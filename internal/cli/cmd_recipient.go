@@ -647,13 +647,26 @@ func (a *App) cmdRekey(args []string) error {
 }
 
 func (a *App) cmdEnv(args []string) error {
-	if len(args) == 0 || args[0] != "rename" {
-		return usageErr("usage: segel env rename <old> <new> [--allow-dirty]")
+	if len(args) == 0 {
+		return usageErr("usage: segel env <rename|check-keys|sync-example> [flags] [args...]")
 	}
+	switch args[0] {
+	case "rename":
+		return a.cmdEnvRename(args[1:])
+	case "check-keys":
+		return a.cmdEnvCheckKeys(args[1:])
+	case "sync-example":
+		return a.cmdEnvSyncExample(args[1:])
+	default:
+		return usageErr("unknown env subcommand %q (expected rename, check-keys, or sync-example)", args[0])
+	}
+}
+
+func (a *App) cmdEnvRename(args []string) error {
 	fs := a.newFlagSet("env rename")
 	var allowDirty bool
 	fs.BoolVar(&allowDirty, "allow-dirty", false, "allow uncommitted modifications on target files")
-	if help, err := parseFlags(fs, args[1:]); err != nil {
+	if help, err := parseFlags(fs, args); err != nil {
 		return err
 	} else if help {
 		return nil

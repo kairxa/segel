@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+FROM scratch
+
+ARG TARGETARCH
+ARG TAG
+
+LABEL org.opencontainers.image.source="https://github.com/kairxa/segel"
+LABEL org.opencontainers.image.description="Post-quantum Git-native secret sealing CLI"
+LABEL org.opencontainers.image.licenses="MIT"
+
+COPY --chmod=0555 dist/segel_${TAG}_linux_${TARGETARCH} /segel
+COPY --chmod=0444 LICENSE /LICENSE
+COPY --chmod=0444 THIRD_PARTY_LICENSES /THIRD_PARTY_LICENSES
+
+USER 65532:65532
+ENTRYPOINT ["/segel"]

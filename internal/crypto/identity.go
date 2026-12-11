@@ -74,9 +74,9 @@ type ResolveOptions struct {
 	PassphraseFunc func(prompt string) ([]byte, error)
 }
 
-// IsCI returns true when CI is set to "true" or "1".
+// IsCI returns true when CI is set to "true" or "1" (case-insensitive).
 func IsCI() bool {
-	v := strings.TrimSpace(os.Getenv("CI"))
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("CI")))
 	return v == "true" || v == "1"
 }
 
@@ -512,15 +512,64 @@ func ReadPassphraseTTY(prompt string) ([]byte, error) {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	pw, err := readLineInterruptible(fd, sigCh)
+	pw, err := readLineInterruptible(fd, sigCh, false)
 	_, _ = fmt.Fprintln(tty)
 	return pw, err
 }
 
+// ReadSecretValueTTY prompts securely on /dev/tty for a single-line secret
+// value (hidden echo, ~1000-byte practical limit due to macOS MAX_CANON).
+// If extra bytes remain queued after the newline (multi-line paste), it flushes
+// the terminal input queue (preventing pasted lines 2..N from executing in the
+// user's shell / landing in shell history!) and returns an actionable error.
+func ReadSecretValueTTY(prompt string) ([]byte, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open /dev/tty for secret prompt (use --stdin for non-interactive input): %w", err)
+	}
+	defer tty.Close()
+	return ReadSecretValueFromTTYFile(tty, prompt)
+}
+
+// ReadSecretValueFromTTYFile implements ReadSecretValueTTY on an already-opened
+// TTY *os.File (exported for deterministic PTY testing).
+func ReadSecretValueFromTTYFile(tty *os.File, prompt string) ([]byte, error) {
+	fd := int(tty.Fd())
+	oldTermios, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
+	if err != nil {
+		return nil, fmt.Errorf("get terminal attributes: %w", err)
+	}
+	noEcho := *oldTermios
+	noEcho.Lflag &^= unix.ECHO
+	noEcho.Lflag |= unix.ICANON | unix.ISIG
+	if err := unix.IoctlSetTermios(fd, ioctlWriteTermios, &noEcho); err != nil {
+		return nil, fmt.Errorf("disable terminal echo: %w", err)
+	}
+	defer func() {
+		_ = unix.IoctlSetTermios(fd, ioctlWriteTermios, oldTermios)
+	}()
+
+	_, _ = fmt.Fprint(tty, prompt)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	val, err := readLineInterruptible(fd, sigCh, true)
+	// Always flush any remaining unread TTY input (including an unterminated
+	// trailing line from a paste or error/signal exit) BEFORE deferred termios
+	// restores ECHO so stray secret bytes never echo into the shell prompt.
+	flushTTYInput(fd)
+	_, _ = fmt.Fprintln(tty)
+	return val, err
+}
+
 // readLineInterruptible reads a single line (capped at 4096 bytes) from fd
 // using unix.Poll + a wakeup self-pipe so signals on sigCh abort immediately
-// without touching fd from another goroutine.
-func readLineInterruptible(fd int, sigCh <-chan os.Signal) ([]byte, error) {
+// without touching fd from another goroutine. When rejectMultiline is true,
+// checks for queued bytes immediately after '\n' and flushes the TTY input
+// queue on multi-line paste.
+func readLineInterruptible(fd int, sigCh <-chan os.Signal, rejectMultiline bool) ([]byte, error) {
 	wakeR, wakeW, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("create wakeup pipe: %w", err)
@@ -592,13 +641,39 @@ func readLineInterruptible(fd int, sigCh <-chan os.Signal) ([]byte, error) {
 				return nil, fmt.Errorf("read tty: %w", rerr)
 			}
 			if rn == 0 || one[0] == '\n' {
+				if rejectMultiline && one[0] == '\n' {
+					// Short grace poll (30 ms) catches multi-line pastes delivered across
+					// terminal/SSH chunk boundaries and flushes lines 2..N before echo returns.
+					checkFd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+					if cn, cerr := unix.Poll(checkFd, 30); cerr == nil && cn > 0 && checkFd[0].Revents&unix.POLLIN != 0 {
+						flushTTYInput(fd)
+						clear(out)
+						return nil, errors.New("multi-line paste detected on TTY; input flushed for safety — use --stdin for multiline or large secrets")
+					}
+				}
+				if rejectMultiline && len(out) >= maxTTYLineLen {
+					flushTTYInput(fd)
+					clear(out)
+					return nil, fmt.Errorf("secret value may have been truncated by the terminal canonical line buffer (>= %d bytes); use --stdin for large secrets", maxTTYLineLen)
+				}
 				break
 			}
 			if one[0] == '\r' {
 				continue
 			}
-			if len(out) >= maxPassLen {
+			if rejectMultiline && len(out) >= maxTTYLineLen {
+				flushTTYInput(fd)
 				clear(out)
+				return nil, fmt.Errorf("secret value may have been truncated by the terminal canonical line buffer (>= %d bytes); use --stdin for large secrets", maxTTYLineLen)
+			}
+			if len(out) >= maxPassLen {
+				if rejectMultiline {
+					flushTTYInput(fd)
+				}
+				clear(out)
+				if rejectMultiline {
+					return nil, fmt.Errorf("secret value exceeds TTY input limit (%d bytes); use --stdin for large secrets", maxPassLen)
+				}
 				return nil, fmt.Errorf("passphrase exceeds maximum length (%d bytes)", maxPassLen)
 			}
 			out = append(out, one[0])

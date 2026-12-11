@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the semantic version string (overrideable via -ldflags).
-var Version = "0.1.0"
+var Version = "0.2.0"
 
 // Exit codes (stable contract).
 const (
@@ -175,19 +175,19 @@ type GlobalOpts struct {
 	StrictPerms  bool
 }
 
-// IsCI reports whether Segel is running in CI mode (`CI=true` or `CI=1`).
+// IsCI reports whether Segel is running in CI mode (`CI=true` or `CI=1`, case-insensitive).
 func IsCI() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("CI")))
-	return v == "true" || v == "1"
+	return crypto.IsCI()
 }
 
 // App holds I/O streams, startup state, and parsed global flags.
 type App struct {
-	Stdin    io.Reader
-	Stdout   io.Writer
-	Stderr   io.Writer
-	OrigCore proc.CoreLimitState
-	Globals  GlobalOpts
+	Stdin            io.Reader
+	Stdout           io.Writer
+	Stderr           io.Writer
+	OrigCore         proc.CoreLimitState
+	Globals          GlobalOpts
+	secretPromptFunc func(prompt string) ([]byte, error) // nil in production -> crypto.ReadSecretValueTTY
 }
 
 // Run is the main CLI entrypoint.
@@ -261,6 +261,12 @@ func Run(args []string, origCore proc.CoreLimitState, stdin io.Reader, stdout, s
 		return app.cmdMv(subArgs)
 	case "edit":
 		return app.cmdEdit(subArgs)
+	case "set":
+		return app.cmdSet(subArgs)
+	case "unset":
+		return app.cmdUnset(subArgs)
+	case "get":
+		return app.cmdGet(subArgs)
 	case "decrypt":
 		return app.cmdDecrypt(subArgs)
 	case "diff":
@@ -273,6 +279,8 @@ func Run(args []string, origCore proc.CoreLimitState, stdin io.Reader, stdout, s
 		return app.cmdExport(subArgs)
 	case "check":
 		return app.cmdCheck(subArgs)
+	case "completion":
+		return app.cmdCompletion(subArgs)
 	default:
 		return usageErr("unknown command %q\n\n%s", sub, mainUsage())
 	}
@@ -523,11 +531,14 @@ Setup & Keys:
 Team & Rotation:
   recipient   Manage recipients (add, remove, rotate, list)
   rekey       Re-seal environments (auto-rotates env_token on removals)
-  env         Manage environments (rename)
+  env         Manage environments (rename, check-keys, sync-example)
 
 Secrets & Consumption:
   seal        Encrypt a secret file into a tracked .segel file
   edit        Decrypt to tmpfs, edit with hardened editor, and re-seal
+  set         Set a single key in a sealed kind=env file (hidden TTY or --stdin)
+  unset       Remove a single key from a sealed kind=env file
+  get         Print a single key value from a sealed kind=env file
   rm          Remove a managed .segel file from .segel.toml and disk
   mv          Move a managed .segel file and re-bind its header path
   run         Decrypt env secrets into memory and exec a command
@@ -536,8 +547,9 @@ Secrets & Consumption:
   diff        Diff a .segel file across Git revisions (keys-only by default)
   merge       Resolve a Git conflict on a .segel file
 
-Verification:
+Verification & Shell:
   check       Run fail-closed Git/CI secret and PQC integrity checks
+  completion  Output static shell completion script (bash, zsh, fish)
   version     Print segel version
 
 Global Flags:

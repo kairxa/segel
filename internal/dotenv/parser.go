@@ -11,6 +11,11 @@ import (
 
 var reKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// ValidKey reports whether key matches Segel's strict .env variable name grammar.
+func ValidKey(key string) bool {
+	return reKey.MatchString(key)
+}
+
 // Entry represents a single parsed KEY=VALUE entry and its 1-based line span.
 type Entry struct {
 	Key       string

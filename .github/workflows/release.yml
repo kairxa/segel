@@ -5,24 +5,41 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+permissions: {}
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      - name: Run full test suite before releasing
+      - name: Run vet and race test suite
         run: |
           go vet ./...
+          GOOS=darwin GOARCH=arm64 go vet ./...
           go test -race -count=1 ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
 
       - name: Build static binaries and tarballs
         env:
@@ -47,7 +64,8 @@ jobs:
             tar -C "${STAGE}" -czf "dist/segel_${TAG}_${GOOS}_${GOARCH}.tar.gz" \
               segel LICENSE THIRD_PARTY_LICENSES README.md
 
-            # Also publish raw static Linux binaries for direct curl+sha256sum CI installs.
+            # Also publish raw static Linux binaries for direct curl+sha256sum CI installs
+            # and the downstream FROM scratch OCI image job.
             if [ "${GOOS}" = "linux" ]; then
               cp "${STAGE}/segel" "dist/segel_${TAG}_${GOOS}_${GOARCH}"
             fi
@@ -66,11 +84,142 @@ jobs:
             dist/segel_*_linux_*
             dist/SHA256SUMS
 
+      - name: Upload release dist for OCI image job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: |
+            dist/segel_*_linux_amd64
+            dist/segel_*_linux_arm64
+            dist/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          EXTRA_FLAGS=()
+          if [[ "${TAG}" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
           gh release create "${TAG}" dist/* \
             --title "segel ${TAG}" \
-            --generate-notes
+            --generate-notes \
+            "${EXTRA_FLAGS[@]}"
+
+  image:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download attested static Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify Linux binary checksums and permissions
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            MATCHES="$(awk -v f1="segel_${TAG}_linux_amd64" -v f2="segel_${TAG}_linux_arm64" '$2 == f1 || $2 == f2' SHA256SUMS)"
+            test "$(printf '%s\n' "${MATCHES}" | wc -l)" -eq 2
+            printf '%s\n' "${MATCHES}" | sha256sum -c -
+          )
+          chmod 0755 "dist/segel_${TAG}_linux_amd64" "dist/segel_${TAG}_linux_arm64"
+
+      - name: Compute OCI image name
+        id: meta
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch scratch OCI image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.scratch
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            TAG=${{ github.ref_name }}
+          provenance: false
+          sbom: false
+
+      - name: Smoke-test pushed multi-arch images and verify binary SHA-256
+        env:
+          TAG: ${{ github.ref_name }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -n "${DIGEST}"
+          EXPECTED_VER="segel ${TAG} (PQ-only: ML-KEM-768 + X25519)"
+          for arch in amd64 arm64; do
+            OUT="$(docker run --rm --platform "linux/${arch}" "${IMAGE}@${DIGEST}" version)"
+            echo "linux/${arch}: ${OUT}"
+            test "${OUT}" = "${EXPECTED_VER}"
+
+            CID="$(docker create --platform "linux/${arch}" "${IMAGE}@${DIGEST}")"
+            docker cp "${CID}:/segel" "/tmp/segel_${arch}"
+            docker rm "${CID}" >/dev/null
+
+            GOT_SHA="$(sha256sum "/tmp/segel_${arch}" | awk '{print $1}')"
+            EXP_SHA="$(awk -v f="segel_${TAG}_linux_${arch}" '$2 == f {print $1}' dist/SHA256SUMS)"
+            test -n "${EXP_SHA}"
+            test "${GOT_SHA}" = "${EXP_SHA}"
+            rm -f "/tmp/segel_${arch}"
+          done
+
+      - name: Tag verified multi-arch OCI manifest list
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          TAG_ARGS=(-t "${IMAGE}:${TAG}")
+          if [[ "${TAG}" != *-* ]]; then
+            TAG_ARGS+=(-t "${IMAGE}:latest")
+          fi
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${IMAGE}@${DIGEST}"
+          TAGGED_DIGEST="sha256:$(docker buildx imagetools inspect --raw "${IMAGE}:${TAG}" | sha256sum | awk '{print $1}')"
+          test "${#TAGGED_DIGEST}" -eq 71
+          echo "digest=${TAGGED_DIGEST}" >> "${GITHUB_OUTPUT}"
+
+      - name: Attest OCI image digest
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.tag.outputs.digest }}
+          push-to-registry: true

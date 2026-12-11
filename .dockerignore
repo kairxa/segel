@@ -1,0 +1,6 @@
+*
+!deploy/Dockerfile.scratch
+!dist/segel_*_linux_amd64
+!dist/segel_*_linux_arm64
+!LICENSE
+!THIRD_PARTY_LICENSES

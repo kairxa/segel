@@ -271,3 +271,62 @@ Each phase ends with `go test -race -count=1 ./...` green before starting the ne
 | **Team Lifecycle, Merge & Recovery** | Replay/swap/forgery/rollback suite (cross-repo, cross-env, file-swap, blind non-keyholder forgery, pre-`remove` & pre-`rotate` rollback, 1-for-1 pubkey swap); `rm` last file clearing `token_id`; `recipient remove`/`rotate` partial-access (preserving inaccessible `token_id`, `rekey` auto-rotating `env_token`, history-aware checklist catching deleted historical keys); B6 mixed-token recovery: **fabricated never-committed `env_token` forgery MUST BE REFUSED by `--recover-token-mismatch` (and `merge` emits forgery alert)**, **transient `token_id` planted in C1 and reverted in C2 within an MR MUST FAIL `segel check --range` AND BE REFUSED by `--first-parent` recovery**, while legitimate auto-merged `--first-parent` historical token recovers cleanly; `merge` across `MERGE_HEAD`, `REBASE_HEAD` (`C^1` base + inverted ref labels), `CHERRY_PICK_HEAD` (`C^1` base), `REVERT_HEAD`, simultaneous multiple head files / octopus / criss-cross / missing-head fail-closed, add/add & modify/delete 2-stage conflicts, `kind=file` conflict-marker block; `edit` (atomic-save rename, concurrent SHA-256 preservation, invalid `.env` retry, `vim`/`nvim`/`gvim`/`mvim` vs plain `vi` flags, deterministic `<500ms` fake clock, `SIGTERM` cleanup); Phase 3 failure + `git restore` recovery; **global plaintext canary grep** across `.git/` (objects, packs, index, logs), temp roots, and stderr after every E2E test; greedy `leakscan` alphanumeric suffix test (`AGE-SECRET-KEY-PQ-1...extra`). |
 | **Fuzzing (`go test -fuzz`)** | `FuzzDotenvParse`, `FuzzDotenvRoundTrip`, `FuzzMerge3Way`, `FuzzInspectCiphertext`, `FuzzEnvelopeHeaderParse`, `FuzzConfigDecode`, `FuzzGitParsers` (`ls-files`, `cat-file`, `log --raw -z`). |
 | **Build & Release Gates** | `go test -race -count=1 ./...`, `go vet ./...`, `CGO_ENABLED=0` static binary verified via `ldd`/`file`, cross-compile checks (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`). |
+
+---
+
+## 6. v0.2.0 Hardened Plan & Implementation Matrix
+
+Prioritized after Round 1 Segel Council plan grill (Opus `7.3/10`, Neon `7.2/10`): every Round 1 blocker and high-value finding is folded into the spec below.
+
+### 6.1 Feature 1 — `segel set` / `segel unset` / `segel get` (Highest Daily Value)
+
+- **CLI Surface:**
+  - `segel set <KEY> [-e <env>] [--file <path.segel>] [--stdin [--raw]]`
+  - `segel unset <KEY> [-e <env>] [--file <path.segel>]`
+  - `segel get <KEY> [-e <env>] [--file <path.segel>] [--raw]`
+- **Hard Security & UX Invariants (Opus B1–B3, A2; Neon B1–B4):**
+  1. **Zero CLI-argument secrets:** Reject `KEY=VALUE`, extra positional args, or unknown `-flag` values (exit 2) **without ever echoing the rejected arg** to stdout/stderr (including sanitized `pflag` errors in `set` and redacted invalid key errors in `unset`/`get`).
+  2. **Dedicated TTY secret prompt (`crypto.ReadSecretValueTTY`):** Never reuse passphrase error strings; echo-off `/dev/tty` with double-prompt confirmation; reject empty on TTY (point to `printf '' | segel set <KEY> --stdin --raw`); detect multi-line paste via `unix.Poll(fd, 30ms)` after `\n` and flush queued input (`TCFLSH`/`TCIFLUSH` on Linux, `TIOCFLUSH` on Darwin/BSD) on every error path **before** restoring termios echo so pasted secret lines never hit the shell prompt; reject canonical-mode lines `>= maxTTYLineLen` (`4095` on Linux / `1023` on BSD/macOS) so silent kernel `ICANON` truncation is impossible.
+  3. **`--stdin` semantics:** Refuse `--stdin` when fd 0 is a TTY; read bounded to `MaxSize+2` (or `MaxSize` with `--raw`); strip at most ONE trailing `\r\n` or `\n` by default (preserving trailing spaces & internal newlines); `--raw` preserves exact bytes (valid only with `--stdin`); reject NUL bytes and invalid UTF-8 without echoing values.
+  4. **Ordering & lock discipline:** Validate key & `IsDangerousKey` -> resolve env/file -> load identity (passphrase prompt happens BEFORE value prompt and BEFORE acquiring `flock`) -> pre-flight decrypt & `VerifyContext` + reject `PENDING REKEY` BEFORE asking the user to type/paste -> read secret value -> acquire `tx.LockRepo` -> reload `.segel.toml` -> decrypt/verify all `kind=env` files in env -> check sibling duplicate keys -> mutate -> enforce `len(updated) <= MaxSize` BEFORE sealing -> `confirmRecipientDrift` -> `crypto.Seal` + `InspectCiphertext` stanza count check -> post-hash TOCTOU check -> `fsutil.WriteAtomicRoot`.
+  5. **Layout-preserving `.env` mutation (`dotenv.SetKey`, `dotenv.UnsetKey`):** Preserves comments, blank lines, ordering, BOM (normalizing CRLF to LF), and leading `export ` / `export\t` prefix; handles multiline `Line..EndLine` spans; unchanged value is a no-op (when no recipient drift); enforces built-in `dotenv.Diff(old, new)` single-change `Op` (`DiffAdded`/`DiffModified`/`DiffRemoved`) semantic invariant (fail-closed on any layout bug).
+  6. **Write env resolution:** Ignores `CI_ENVIRONMENT_NAME` for writes; prints explicit stderr notice when using `SEGEL_ENV`; multi-file envs require `--file` on `set`, auto-discover on `unset` (failing closed naming both files if a duplicate exists).
+  7. **`unset` allows dangerous keys:** Operators can remove an accidentally sealed `PATH` / `LD_PRELOAD`; missing key fails exit 1.
+  8. **`get` parity:** Uses `decryptAndParseEnvEntries` (full AEAD + context + `CI=true` recipient-drift fail-closed), distinguishes `EMPTY=` (exit 0) from missing key (exit 1, key name only), supports `--raw` for exact round-tripping with `set --stdin --raw`.
+
+### 6.2 Feature 2 — `segel env check-keys` & `segel env sync-example`
+
+- **`segel env check-keys [-e <env> | --all] [--against <path>] [--strict]`:**
+  - Defaults `--against` to `<repoRoot>/.env.example`, read via `readExternalRegularNoFollow` (no symlinks/FIFOs, bounded size).
+  - Never prints secret values (key names only). Missing keys exit 1; extra keys warn + exit 0 by default, exit 1 under `--strict`.
+  - `--all` computes expected decryptable envs upfront via fingerprint intersection against `.segel.toml` (printing skipped envs to stderr, failing closed exit 3 if 0 accessible envs) — never fails open by silently skipping a tampered env. Mode B (`--all` without `--against`) intentionally dropped.
+- **`segel env sync-example [-e <env>] [-o <path>]`:**
+  - Defaults `-o` to `<repoRoot>/.env.example`, written `0644` atomically via `os.Root` + `CheckNoSymlinkPath` + regular-file `Lstat` check.
+  - **Inverse safety contract:** Refuses `.git/`, `*.segel`, `.segel.toml`, `.gitattributes`, `.gitignore`, managed counterparts, and any path not explicitly in `[check].allow_plaintext` (default `[".env.example"]`). Refuses writing if existing/resulting file contains private key PEM or `AGE-SECRET-KEY-PQ-1` markers.
+  - **Zero encrypted leakage (`dotenv.SyncExample`):** Accepts ONLY `sourceKeys []string` (never encrypted comments or values); preserves existing comments & safe placeholders in `.env.example`, removes deleted multiline keys, appends new keys as `KEY=` deterministically. Redundant `--check` flag intentionally dropped (use `check-keys --strict`).
+
+### 6.3 Feature 3 — `ghcr.io/kairxa/segel` Multi-Arch `FROM scratch` OCI Image
+
+- **`deploy/Dockerfile.scratch`:** `FROM scratch`, `COPY --chmod=0555 dist/segel_${TAG}_linux_${TARGETARCH} /segel`, `LICENSE`, `THIRD_PARTY_LICENSES`, `USER 65532:65532`, `ENTRYPOINT ["/segel"]`, OCI source/description/license labels.
+- **`.github/workflows/release.yml` (least-privilege 3-job split):**
+  - Top-level `permissions: {}`.
+  - `test` (`contents: read`): `go vet ./...`, `GOOS=darwin GOARCH=arm64 go vet ./...`, `go test -race -count=1 ./...`.
+  - `release` (`needs: test`; `contents: write`, `id-token: write`, `attestations: write`): builds all 4 static targets + raw Linux binaries + `SHA256SUMS`, runs `actions/attest-build-provenance@v2`, uploads `release-dist` artifact (`retention-days: 1`), publishes GitHub Release (with `--prerelease` when tag contains `-`).
+  - `image` (`needs: release`; `contents: read`, `packages: write`, `id-token: write`, `attestations: write`): downloads `release-dist`, verifies exact Linux binary checksums against `SHA256SUMS` (exact `awk` match == 2 lines), builds & pushes `linux/amd64,linux/arm64` **by digest only**, runs `docker run --platform` version smoke test + extracts `/segel` to verify exact SHA-256 against `SHA256SUMS` on BOTH arches, THEN applies `:vX.Y.Z` (and `:latest` ONLY on non-prerelease tags) via `docker buildx imagetools create`, and attests the pushed OCI index digest (`actions/attest-build-provenance@v2` with `push-to-registry: true`). All checkouts use `persist-credentials: false`.
+
+### 6.4 Feature 4 — Static-Only `segel completion bash|zsh|fish`
+
+- **Zero dynamic `__complete` hooks (Opus B5, Neon B7):** Drops dynamic `.segel.toml` completion completely to eliminate bash `compgen -W "$(...)"` command-injection risk when TAB-completing in untrusted repos.
+- Outputs 100% static completion scripts for `bash`, `zsh`, and `fish` covering all subcommands, nested `env` and `recipient` subcommands, flags, and native shell `*.segel` file globbing.
+
+### 6.5 Built vs Missing Status (Pre-Council Snapshot)
+
+| Item | Plan Requirement | Implementation & Tests | Status |
+|---|---|---|---|
+| TTY secret prompt & paste flush | `ReadSecretValueTTY` + `unix.Poll` + `TCFLSH`/`TIOCFLUSH` before echo restore | `internal/crypto/identity.go`, `termios_linux.go`, `termios_bsd.go`, `pty_linux_test.go`, `crypto_test.go` | Built & verified |
+| Layout-preserving `.env` CRUD | `SetKey`, `UnsetKey`, `SyncExample` + `Diff` invariant + fuzzers | `internal/dotenv/parser.go`, `mutate.go`, `mutate_test.go` (`FuzzSetKey`, `FuzzUnsetKey`) | Built & verified |
+| `set` / `unset` / `get` CLI | All Opus/Neon invariants (no CLI val echo, preflight, lock order, `--max-size`, drift/PENDING REKEY, multi-file, concurrency) | `internal/cli/cmd_kv.go`, `tty_linux.go`, `tty_bsd.go`, `app.go`, `kv_tty_test.go`, `v02_pty_linux_test.go`, `v02_test.go` | Built & verified |
+| `env check-keys` & `sync-example` | Key-only parity, `--all` upfront FP intersection, `--strict`, inverse safety contract, `0644`, zero encrypted comment/value copy | `internal/cli/cmd_env_keys.go`, `cmd_recipient.go`, `internal/check/check.go`, `v02_test.go` | Built & verified |
+| Static `completion` | `bash`/`zsh`/`fish`, zero `__complete` / `compgen -W "$("`, `bash -n` check | `internal/cli/cmd_completion.go`, `v02_test.go` | Built & verified |
+| Multi-arch `scratch` OCI + release CI | `deploy/Dockerfile.scratch`, `.dockerignore`, 3-job least-privilege `release.yml`, push-by-digest -> sha256 + `docker run` smoke test -> `imagetools create` -> OCI attestation | `deploy/Dockerfile.scratch`, `.dockerignore`, `.github/workflows/release.yml`, `README.md` | Built; live GHCR push pending first `v0.2.0` tag (note: new GHCR package requires one-time toggle to Public) |
+| Dual-model Council sign-off (`>= 8.5/10`) | Written `>= 8.5/10` + `land now` from Opus 5.5 high + Neon high | Opus 5.5 high: `9.0 / 10` (`land now`, R2); Neon high: `9.6 / 10` (`land now`, R3) | Signed off |

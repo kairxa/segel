@@ -315,7 +315,7 @@ func validateSnapshot(repoRoot string, entries []git.TreeEntry, cached bool, rev
 		}
 
 		// Filename denylist (case-insensitive on basename, honoring exact-path allow_plaintext).
-		blocked, isPEM := isDenylistedFilename(e.Path)
+		blocked, isPEM := IsDenylistedFilename(e.Path)
 		_, exempted := allowPlain[e.Path]
 		if blocked && !exempted {
 			if isPEM {
@@ -546,7 +546,7 @@ func validateRangeHistory(repoRoot, baseSHA, headSHA string, commits []string, c
 		}
 
 		// Filename denylist honoring ONLY HEAD's allow_plaintext (blocks C1-allowlist/C2-delete sneak attack).
-		blocked, isPEM := isDenylistedFilename(ch.Path)
+		blocked, isPEM := IsDenylistedFilename(ch.Path)
 		_, exempted := headAllowPlain[ch.Path]
 		if blocked && !exempted {
 			if isPEM {
@@ -701,7 +701,9 @@ func validateDecryptEnv(repoRoot string, cfg *config.Config, entries []git.TreeE
 	})
 }
 
-func isDenylistedFilename(relPath string) (blocked bool, isPEM bool) {
+// IsDenylistedFilename reports whether relPath's basename matches Segel's
+// case-insensitive plaintext secret filename denylist (and whether it is a PEM file).
+func IsDenylistedFilename(relPath string) (blocked bool, isPEM bool) {
 	base := strings.ToLower(path.Base(relPath))
 	if strings.HasSuffix(base, ".segel") {
 		return false, false

@@ -752,7 +752,7 @@ func TestReadLineInterruptibleAndRecipientCap(t *testing.T) {
 		_ = w1.Close()
 	}()
 	sigCh1 := make(chan os.Signal, 1)
-	got, err := readLineInterruptible(int(r1.Fd()), sigCh1)
+	got, err := readLineInterruptible(int(r1.Fd()), sigCh1, false)
 	if err != nil || string(got) != "my-secret" {
 		t.Fatalf("readLineInterruptible normal: got %q err=%v", got, err)
 	}
@@ -770,7 +770,7 @@ func TestReadLineInterruptibleAndRecipientCap(t *testing.T) {
 		sigCh2 <- syscall.SIGINT
 	}()
 	start := time.Now()
-	_, err = readLineInterruptible(int(r2.Fd()), sigCh2)
+	_, err = readLineInterruptible(int(r2.Fd()), sigCh2, false)
 	var intr ErrInterrupted
 	if !errors.As(err, &intr) || intr.ExitCode() != 130 {
 		t.Fatalf("expected ErrInterrupted(130), got %v", err)
@@ -791,7 +791,7 @@ func TestReadLineInterruptibleAndRecipientCap(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 		sigCh3 <- syscall.SIGTERM
 	}()
-	_, err = readLineInterruptible(int(r3.Fd()), sigCh3)
+	_, err = readLineInterruptible(int(r3.Fd()), sigCh3, false)
 	if !errors.As(err, &intr) || intr.ExitCode() != 143 {
 		t.Fatalf("expected ErrInterrupted(143), got %v", err)
 	}
@@ -840,4 +840,42 @@ func FuzzEnvelopeHeaderParse(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestReadLineInterruptibleMultilineAndIsCI(t *testing.T) {
+	// Pipe with extra queued bytes after first '\n' triggers multi-line rejection when rejectMultiline=true.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if _, err := w.Write([]byte("line1\nline2\n")); err != nil {
+		t.Fatal(err)
+	}
+	sigCh := make(chan os.Signal, 1)
+	_, err = readLineInterruptible(int(r.Fd()), sigCh, true)
+	if err == nil || !strings.Contains(err.Error(), "multi-line paste detected") {
+		t.Fatalf("expected multi-line paste rejection, got %v", err)
+	}
+
+	// IsCI accepts case-insensitive true/1 and rejects empty/false/0/other.
+	for _, tc := range []struct {
+		val  string
+		want bool
+	}{
+		{"true", true},
+		{"TRUE", true},
+		{"True", true},
+		{"1", true},
+		{"", false},
+		{"false", false},
+		{"0", false},
+		{"yes", false},
+	} {
+		t.Setenv("CI", tc.val)
+		if got := IsCI(); got != tc.want {
+			t.Fatalf("IsCI() with CI=%q: got %v want %v", tc.val, got, tc.want)
+		}
+	}
 }
