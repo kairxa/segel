@@ -903,3 +903,156 @@ func TestE2EAdversarialSecurityAndRecovery(t *testing.T) {
 
 	assertNoCanaryInRepo(t, repoDir)
 }
+
+type unlabeledE2EHybridRecipient struct {
+	r *age.HybridRecipient
+}
+
+func (u unlabeledE2EHybridRecipient) Wrap(fileKey []byte) ([]*age.Stanza, error) {
+	return u.r.Wrap(fileKey)
+}
+
+func TestHardeningPQParityDenylistAndChecklist(t *testing.T) {
+	repoDir := t.TempDir()
+	homeDir := t.TempDir()
+	baseEnv := []string{"HOME=" + homeDir, "XDG_CONFIG_HOME=" + filepath.Join(homeDir, ".config")}
+
+	mustGit(t, repoDir, nil, "init")
+	mustGit(t, repoDir, nil, "config", "user.email", "alice@example.com")
+	mustGit(t, repoDir, nil, "config", "user.name", "Alice")
+
+	aliceKey := filepath.Join(homeDir, "alice.key")
+	bobKey := filepath.Join(homeDir, "bob.key")
+	mustSegel(t, repoDir, baseEnv, "keygen", "-o", aliceKey)
+	mustSegel(t, repoDir, baseEnv, "keygen", "-o", bobKey)
+	bobPub := strings.TrimSpace(mustSegel(t, repoDir, baseEnv, "-i", bobKey, "pubkey").stdout)
+
+	mustSegel(t, repoDir, baseEnv, "-i", aliceKey, "init", "--envs", "dev", "--name", "alice")
+	mustGit(t, repoDir, nil, "add", ".")
+	mustGit(t, repoDir, nil, "commit", "-m", "init")
+
+	mustSegel(t, repoDir, baseEnv, "-i", aliceKey, "recipient", "add", "bob", bobPub, "--role", "human", "--env", "dev")
+	mustGit(t, repoDir, nil, "add", ".")
+	mustGit(t, repoDir, nil, "commit", "-m", "add bob")
+
+	// Seal a valid .env.dev containing a newly denylisted key (CURL_CA_BUNDLE) + normal key.
+	_ = os.WriteFile(filepath.Join(repoDir, ".env.dev"), []byte("APP_KEY=ok\nCURL_CA_BUNDLE=/tmp/ca.pem\n"), 0600)
+	_ = os.WriteFile(filepath.Join(repoDir, ".env.example"), []byte("APP_KEY=\nCURL_CA_BUNDLE=\n"), 0644)
+	mustSegel(t, repoDir, baseEnv, "-i", aliceKey, "seal", ".env.dev", "-e", "dev", "--rm")
+	mustGit(t, repoDir, nil, "add", ".")
+	mustGit(t, repoDir, nil, "commit", "-m", "seal env with CURL_CA_BUNDLE")
+
+	// 1. Denylist scope: read-only `get` and `env check-keys` SUCCEED on legacy CURL_CA_BUNDLE,
+	//    while `run` and `export` REFUSE it unless allowlisted in [run].allow_dangerous_env.
+	if got := strings.TrimSpace(mustSegel(t, repoDir, baseEnv, "-i", aliceKey, "get", "CURL_CA_BUNDLE", "-e", "dev").stdout); got != "/tmp/ca.pem" {
+		t.Fatalf("expected segel get to read CURL_CA_BUNDLE, got %q", got)
+	}
+	mustSegel(t, repoDir, baseEnv, "-i", aliceKey, "env", "check-keys", "-e", "dev", "--against", ".env.example", "--strict")
+	if r := runSegel(t, repoDir, baseEnv, "-i", aliceKey, "run", "-e", "dev", "--", "true"); r.code == 0 || !strings.Contains(r.stderr, "CURL_CA_BUNDLE") {
+		t.Fatalf("expected segel run to refuse CURL_CA_BUNDLE, got code=%d stderr=%s", r.code, r.stderr)
+	}
+	if r := runSegel(t, repoDir, baseEnv, "-i", aliceKey, "export", "-e", "dev"); r.code == 0 || !strings.Contains(r.stderr, "CURL_CA_BUNDLE") {
+		t.Fatalf("expected segel export to refuse CURL_CA_BUNDLE, got code=%d stderr=%s", r.code, r.stderr)
+	}
+
+	// Clean up CURL_CA_BUNDLE so remaining subtests run cleanly.
+	mustSegel(t, repoDir, baseEnv, "-i", aliceKey, "unset", "CURL_CA_BUNDLE", "-e", "dev")
+	mustGit(t, repoDir, nil, "commit", "-am", "unset CURL_CA_BUNDLE")
+
+	// 2. Plant a mixed PQ + classical X25519 commit in history, then restore a clean commit on HEAD,
+	//    so we can verify BOTH:
+	//    (a) live exit code 3 (ExitCryptoOrAuth) across cryptoErr AND mapErr-routed commands, and
+	//    (b) collectUpstreamRotationChecklist surfacing the tampered historical blob during `recipient remove`.
+	aliceLoaded, err := crypto.LoadIdentityFromFile(aliceKey, crypto.SourceFlag, crypto.ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobLoaded, err := crypto.LoadIdentityFromFile(bobKey, crypto.SourceFlag, crypto.ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanBytes, err := os.ReadFile(filepath.Join(repoDir, ".env.dev.segel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfClean, err := crypto.Open(bytes.NewReader(cleanBytes), aliceLoaded.Identity, crypto.DefaultMaxPayloadBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawHdrJSON, err := crypto.MarshalCanonicalHeader(sfClean.Header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner := append(append([]byte(crypto.HeaderPrefix), rawHdrJSON...), '\n')
+	inner = append(inner, []byte("TAMPERED_KEY=secret\n")...)
+
+	xid, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mixedBuf bytes.Buffer
+	mw, err := age.Encrypt(
+		&mixedBuf,
+		unlabeledE2EHybridRecipient{r: aliceLoaded.Identity.Recipient()},
+		unlabeledE2EHybridRecipient{r: bobLoaded.Identity.Recipient()},
+		xid.Recipient(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = mw.Write(inner)
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mixedCT := mixedBuf.Bytes()
+
+	// Write mixedCT on disk and commit it (bypassing hook) to test live commands + historical checklist.
+	_ = os.WriteFile(filepath.Join(repoDir, ".env.dev.segel"), mixedCT, 0644)
+	mustGit(t, repoDir, nil, "commit", "--no-verify", "-am", "plant tampered hybrid+classical blob")
+
+	// (a) Verify exit code 3 (ExitCryptoOrAuth) on BOTH cryptoErr commands (run, decrypt)
+	//     AND mapErr-routed commands (rekey, set --stdin)!
+	for _, tc := range []struct {
+		name  string
+		stdin string
+		args  []string
+	}{
+		{"run", "", []string{"-i", aliceKey, "run", "-e", "dev", "--", "true"}},
+		{"decrypt", "", []string{"-i", aliceKey, "decrypt", ".env.dev.segel"}},
+		{"rekey", "", []string{"-i", aliceKey, "--yes", "rekey", "-e", "dev"}},
+		{"set", "val\n", []string{"-i", aliceKey, "set", "NEW_KEY", "-e", "dev", "--stdin"}},
+	} {
+		cmd := exec.Command(getSegelBin(t), tc.args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(), baseEnv...)
+		if tc.stdin != "" {
+			cmd.Stdin = strings.NewReader(tc.stdin)
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else {
+				t.Fatalf("%s: unexpected exec err: %v", tc.name, err)
+			}
+		}
+		if code != 3 {
+			t.Fatalf("%s on tampered hybrid+classical file: expected exit code 3 (ExitCryptoOrAuth), got %d; stderr:\n%s", tc.name, code, stderr.String())
+		}
+	}
+
+	// (b) Restore clean .env.dev.segel on HEAD (leaving the tampered blob in git history!),
+	//     then remove bob and verify the upstream rotation checklist surfaces the tampered historical blob!
+	_ = os.WriteFile(filepath.Join(repoDir, ".env.dev.segel"), cleanBytes, 0644)
+	mustGit(t, repoDir, nil, "commit", "-am", "restore clean .env.dev.segel")
+
+	rmRes := mustSegel(t, repoDir, baseEnv, "-i", aliceKey, "--yes", "recipient", "remove", "bob", "--all")
+	combined := rmRes.stdout + "\n" + rmRes.stderr
+	if !strings.Contains(combined, ".env.dev.segel (unverifiable envelope — rotate all keys in this file)") {
+		t.Fatalf("expected rotation checklist to surface tampered historical blob, got:\n%s", combined)
+	}
+}

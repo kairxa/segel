@@ -5,6 +5,7 @@ package crypto
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -454,6 +455,179 @@ func TestInspectCiphertextAdversarial(t *testing.T) {
 	hugeHeader.Write(fakePayload)
 	if _, err := InspectCiphertext(bytes.NewReader(hugeHeader.Bytes()), int64(hugeHeader.Len())); err == nil {
 		t.Fatal("expected InspectCiphertext to reject >512 KiB header")
+	}
+
+	// 8. Synthetic 257-stanza mlkem768x25519 header (~400 KiB, under 512 KiB) MUST be rejected
+	//    by BOTH InspectCiphertext and Open due to MaxEnvRecipients = 256 cap.
+	var overRcpt bytes.Buffer
+	overRcpt.WriteString("age-encryption.org/v1\n")
+	for i := 0; i < MaxEnvRecipients+1; i++ {
+		overRcpt.WriteString("-> mlkem768x25519 " + validEnc + "\n" + validBody + "\n")
+	}
+	overRcpt.WriteString("--- " + fakeMac + "\n")
+	overRcpt.Write(fakePayload)
+	if overRcpt.Len() > MaxAgeHeaderBytes {
+		t.Fatalf("expected 257-stanza synthetic blob to stay under 512 KiB, got %d bytes", overRcpt.Len())
+	}
+	if _, err := InspectCiphertext(bytes.NewReader(overRcpt.Bytes()), int64(overRcpt.Len())); err == nil {
+		t.Fatal("expected InspectCiphertext to reject 257-stanza PQ header")
+	}
+	if _, err := Open(bytes.NewReader(overRcpt.Bytes()), id1, DefaultMaxPayloadBytes); !errors.Is(err, ErrInvalidPQEnvelope) {
+		t.Fatalf("expected Open to reject 257-stanza PQ header with ErrInvalidPQEnvelope, got: %v", err)
+	}
+
+	// 9. InspectCiphertext(r, -1) MUST succeed on a valid >512 KiB stream (1 stanza + 600 KiB payload).
+	bigPayload := bytes.Repeat([]byte("A"), 600*1024)
+	bigCT, err := Seal(hdr, bigPayload, []*age.HybridRecipient{id1.Recipient()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bigCT) <= MaxAgeHeaderBytes {
+		t.Fatalf("expected bigCT > 512 KiB, got %d", len(bigCT))
+	}
+	bigRep, err := InspectCiphertext(bytes.NewReader(bigCT), -1)
+	if err != nil {
+		t.Fatalf("InspectCiphertext(bigCT, -1) failed: %v", err)
+	}
+	if bigRep.StanzaCount != 1 {
+		t.Fatalf("expected 1 stanza, got %d", bigRep.StanzaCount)
+	}
+}
+
+// unlabeledHybridRecipient wraps *age.HybridRecipient exposing only age.Recipient
+// (omitting RecipientWithLabels) so tests can craft a mixed PQ + classical X25519
+// ciphertext that raw age.Decrypt accepts (per filippo.io/age pq.go:69-70).
+type unlabeledHybridRecipient struct {
+	r *age.HybridRecipient
+}
+
+func (u unlabeledHybridRecipient) Wrap(fileKey []byte) ([]*age.Stanza, error) {
+	return u.r.Wrap(fileKey)
+}
+
+func TestOpenEnforcesPQStanzasAndParity(t *testing.T) {
+	id, hdr, commit := testHeaderAndKey(t)
+	hdr.Rcpt = []string{RecipientFingerprint(id.Recipient())}
+	rawHdrJSON, err := MarshalCanonicalHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainEnv := []byte("SECRET=super-secret-value\n")
+	innerBytes := append(append([]byte(HeaderPrefix), rawHdrJSON...), '\n')
+	innerBytes = append(innerBytes, plainEnv...)
+
+	expected := ExpectedContext{
+		RepoID:  hdr.RepoID,
+		Env:     hdr.Env,
+		Path:    hdr.Path,
+		Kind:    hdr.Kind,
+		TokenID: commit,
+		Rcpt:    hdr.Rcpt,
+	}
+
+	// 1. Mixed Hybrid PQ + classical X25519 file: raw age.Decrypt SUCCEEDS,
+	//    while Open, buffered OpenToFile, and streaming OpenToFile all REJECT with ErrInvalidPQEnvelope.
+	xid, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mixedBuf bytes.Buffer
+	mw, err := age.Encrypt(&mixedBuf, unlabeledHybridRecipient{r: id.Recipient()}, xid.Recipient())
+	if err != nil {
+		t.Fatalf("craft mixed PQ+X25519 ciphertext: %v", err)
+	}
+	_, _ = mw.Write(innerBytes)
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mixedCT := mixedBuf.Bytes()
+
+	// Prove raw age.Decrypt WOULD have accepted this downgraded file!
+	rawDec, err := age.Decrypt(bytes.NewReader(mixedCT), id)
+	if err != nil {
+		t.Fatalf("expected raw age.Decrypt to succeed on mixed fixture: %v", err)
+	}
+	if _, err := io.ReadAll(rawDec); err != nil {
+		t.Fatalf("read raw age.Decrypt: %v", err)
+	}
+
+	if _, err := Open(bytes.NewReader(mixedCT), id, DefaultMaxPayloadBytes); !errors.Is(err, ErrInvalidPQEnvelope) {
+		t.Fatalf("expected Open to reject mixed PQ+X25519 with ErrInvalidPQEnvelope, got: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		maxSize int64
+	}{
+		{"buffered", DefaultMaxPayloadBytes},
+		{"streaming", DefaultMaxPayloadBytes + 1},
+	} {
+		destDir := filepath.Join(t.TempDir(), "never-created-"+tc.name)
+		dest := filepath.Join(destDir, "out.env")
+		if _, _, err := OpenToFile(bytes.NewReader(mixedCT), id, expected, dest, 0600, tc.maxSize); !errors.Is(err, ErrInvalidPQEnvelope) {
+			t.Fatalf("expected %s OpenToFile to reject mixed PQ+X25519 with ErrInvalidPQEnvelope, got: %v", tc.name, err)
+		}
+		if _, statErr := os.Stat(destDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%s OpenToFile must not create destination dir on PQ framing rejection", tc.name)
+		}
+	}
+
+	// 2. Stealth extra PQ stanza (2 mlkem768x25519 stanzas, 1 fingerprint in hdr.Rcpt):
+	//    Open, buffered OpenToFile, and streaming OpenToFile MUST reject with ErrContextMismatch.
+	id2, err := GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stealthBuf bytes.Buffer
+	sw, err := age.Encrypt(&stealthBuf, id.Recipient(), id2.Recipient())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = sw.Write(innerBytes)
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stealthCT := stealthBuf.Bytes()
+
+	if _, err := Open(bytes.NewReader(stealthCT), id, DefaultMaxPayloadBytes); !errors.Is(err, ErrContextMismatch) {
+		t.Fatalf("expected Open to reject stealth extra PQ stanza with ErrContextMismatch, got: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		maxSize int64
+	}{
+		{"buffered", DefaultMaxPayloadBytes},
+		{"streaming", DefaultMaxPayloadBytes + 1},
+	} {
+		destDir := filepath.Join(t.TempDir(), "stealth-"+tc.name)
+		dest := filepath.Join(destDir, "out.env")
+		if _, _, err := OpenToFile(bytes.NewReader(stealthCT), id, expected, dest, 0600, tc.maxSize); !errors.Is(err, ErrContextMismatch) {
+			t.Fatalf("expected %s OpenToFile to reject stealth extra PQ stanza with ErrContextMismatch, got: %v", tc.name, err)
+		}
+		if _, statErr := os.Stat(destDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%s OpenToFile must not create destination dir on stanza-count mismatch", tc.name)
+		}
+	}
+
+	// 3. io.TeeReader hash integrity over >512 KiB + 1 file (exercises io.MultiReader hand-off).
+	largePayload := bytes.Repeat([]byte("K=0123456789abcdef\n"), 35000) // ~665 KiB > MaxAgeHeaderBytes
+	largeCT, err := Seal(hdr, largePayload, []*age.HybridRecipient{id.Recipient()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(largeCT) <= MaxAgeHeaderBytes+1 {
+		t.Fatalf("expected largeCT > 512 KiB + 1, got %d bytes", len(largeCT))
+	}
+	wantSum := sha256.Sum256(largeCT)
+	h := sha256.New()
+	sf, err := Open(io.TeeReader(bytes.NewReader(largeCT), h), id, DefaultMaxPayloadBytes)
+	if err != nil {
+		t.Fatalf("Open(TeeReader largeCT): %v", err)
+	}
+	if !bytes.Equal(sf.Payload, largePayload) {
+		t.Fatal("largeCT payload mismatch after MultiReader hand-off")
+	}
+	if !bytes.Equal(h.Sum(nil), wantSum[:]) {
+		t.Fatalf("TeeReader SHA-256 mismatch: got %x, want %x", h.Sum(nil), wantSum)
 	}
 }
 

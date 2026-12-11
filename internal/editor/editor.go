@@ -32,16 +32,37 @@ func (e SignalError) ExitCode() int {
 const ImmediateExitThreshold = 500 * time.Millisecond
 
 var guiEditors = map[string]bool{
-	"code":          true,
-	"code-insiders": true,
-	"subl":          true,
-	"sublime_text":  true,
-	"idea":          true,
-	"goland":        true,
-	"cursor":        true,
-	"zed":           true,
-	"atom":          true,
-	"micro":         true, // writes backups under ~/.config/micro/backups
+	"code":              true,
+	"code-insiders":     true,
+	"code-oss":          true,
+	"codium":            true,
+	"vscodium":          true,
+	"cursor":            true,
+	"windsurf":          true,
+	"positron":          true,
+	"kiro":              true,
+	"trae":              true,
+	"subl":              true,
+	"sublime_text":      true,
+	"idea":              true,
+	"goland":            true,
+	"webstorm":          true,
+	"pycharm":           true,
+	"phpstorm":          true,
+	"rubymine":          true,
+	"clion":             true,
+	"rider":             true,
+	"rustrover":         true,
+	"fleet":             true,
+	"zed":               true,
+	"atom":              true,
+	"nvim-qt":           true,
+	"gedit":             true,
+	"gnome-text-editor": true,
+	"kate":              true,
+	"emacs":             true,
+	"emacsclient":       true,
+	"micro":             true, // writes backups under ~/.config/micro/backups
 }
 
 // Runner executes an interactive editor with hardening flags and injectable clock.
@@ -169,14 +190,15 @@ func isVimFamily(base string) bool {
 }
 
 func isGuiVim(base string) bool {
-	return base == "gvim" || base == "mvim" || base == "nvim-qt"
+	return base == "gvim" || base == "mvim"
 }
 
 // BuildArgs builds the hardened executable and argument vector for editing
 // filePath. Rejects `--` in userArgs (which would neutralize appended flags),
 // hardens vim/nvim/gvim/mvim (including when `vi` symlinks to vim/nvim) with
-// `nomodeline` and `silent! set ...` (compatible with vim.tiny without
-// +persistent_undo), and warns on GUI/backup-writing editors.
+// `-u NONE --noplugin`, `nomodeline`, and split `silent! set ...` commands
+// (compatible with vim.tiny without +persistent_undo), and warns on GUI or
+// backup-writing editors.
 func BuildArgs(editorCmd, filePath string) (bin string, args []string, guiWarn string, err error) {
 	parts, err := SplitCommand(editorCmd)
 	if err != nil {
@@ -190,15 +212,23 @@ func BuildArgs(editorCmd, filePath string) (bin string, args []string, guiWarn s
 	base := resolveEffectiveBase(bin)
 
 	const (
-		// Pre-vimrc + BufReadPre autocmd ensures nomodeline holds even if user vimrc re-enables modelines before file load.
-		vimPreCmd  = "silent! set nobackup nowritebackup noundofile noswapfile nomodeline | silent! autocmd BufReadPre * setlocal nomodeline"
-		vimPostCmd = "silent! setlocal nobackup nowritebackup noundofile noswapfile nomodeline"
+		// Run nocompatible FIRST (in its own `|` segment) because switching from
+		// compatible -> nocompatible under `-u NONE` resets Vim's global `modeline`
+		// back to on. Keep security options in a separate segment from `noundofile`
+		// so an E518 unknown-option error in stripped builds can never abort them.
+		vimPreCmd  = "silent! set nocompatible backspace=indent,eol,start | silent! set nobackup nowritebackup noswapfile nomodeline | silent! set noundofile | silent! autocmd BufReadPre * setlocal nomodeline"
+		vimPostCmd = "silent! setlocal nobackup nowritebackup noswapfile nomodeline | silent! setlocal noundofile"
 	)
 
 	switch {
 	case isVimFamily(base):
 		args = append(args, userArgs...)
+		if !strings.HasPrefix(base, "nvim") && base != "lvim" && slices.Contains(userArgs, "-g") {
+			args = append(args, "-U", "NONE")
+		}
 		args = append(args,
+			"-u", "NONE",
+			"--noplugin",
 			"-n", "-i", "NONE",
 			"--cmd", vimPreCmd,
 			"-c", vimPostCmd,
@@ -206,10 +236,11 @@ func BuildArgs(editorCmd, filePath string) (bin string, args []string, guiWarn s
 		)
 	case isGuiVim(base):
 		args = append(args, userArgs...)
-		if base == "gvim" || base == "mvim" {
-			args = append(args, "-f")
-		}
 		args = append(args,
+			"-f",
+			"-u", "NONE",
+			"-U", "NONE",
+			"--noplugin",
 			"-n", "-i", "NONE",
 			"--cmd", vimPreCmd,
 			"-c", vimPostCmd,

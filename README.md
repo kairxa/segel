@@ -18,7 +18,7 @@
   - `segel decrypt <file.segel> [-o <path>] [--mode 0600]` — verifies AEAD-to-EOF and inner context before releasing a single byte.
 - **Safe single-key updates, editing, diffing, and merging:**
   - `segel set <KEY> [-e <env>] [--stdin [--raw]]` / `segel unset <KEY>` / `segel get <KEY>` — layout-preserving `.env` CRUD with hidden `/dev/tty` double-prompt (never accepts values as CLI args) and multi-line paste protection.
-  - `segel edit <file.segel>` — private `0700` tmpfs directory, hardened `vim`/`nvim` flags (`-n -i NONE`, `nomodeline`, `BufReadPre`), optimistic SHA-256 concurrency protection, and best-effort zero-overwrite cleanup.
+  - `segel edit <file.segel>` — private `0700` tmpfs directory, hardened `vim`/`nvim` flags (`-u NONE --noplugin -n -i NONE`, `nomodeline`, `BufReadPre` — blocking plugins/AI autocomplete), optimistic SHA-256 concurrency protection, and best-effort zero-overwrite cleanup.
   - `segel diff <file.segel> [rev1 [rev2]]` — keys-only by default (`--values` opt-in), verifies historical commits against `<rev>:.segel.toml`.
   - `segel merge <file.segel>` — explicit conflict resolver supporting `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and `REVERT_HEAD`.
 - **Schema parity & `.env.example` sync:**
@@ -36,7 +36,7 @@ Download from [GitHub Releases](https://github.com/kairxa/segel/releases) and ve
 
 ```sh
 # Example (Linux amd64):
-VERSION="v0.2.0"
+VERSION="v0.2.1"
 curl -fsSLO "https://github.com/kairxa/segel/releases/download/${VERSION}/segel_${VERSION}_linux_amd64.tar.gz"
 curl -fsSLO "https://github.com/kairxa/segel/releases/download/${VERSION}/SHA256SUMS"
 grep "segel_${VERSION}_linux_amd64.tar.gz" SHA256SUMS | sha256sum -c -
@@ -49,7 +49,7 @@ install -m 0755 segel ~/.local/bin/segel
 Copy the static binary straight into any multi-stage Dockerfile (pin a release tag or `@sha256:` digest):
 
 ```dockerfile
-COPY --from=ghcr.io/kairxa/segel:v0.2.0 /segel /usr/local/bin/segel
+COPY --from=ghcr.io/kairxa/segel:v0.2.1 /segel /usr/local/bin/segel
 ENTRYPOINT ["segel", "run", "-e", "prod", "--"]
 CMD ["./my-server"]
 ```
@@ -57,7 +57,7 @@ CMD ["./my-server"]
 ### Go install (Go 1.26+)
 
 ```sh
-go install github.com/kairxa/segel/cmd/segel@v0.2.0
+go install github.com/kairxa/segel/cmd/segel@v0.2.1
 ```
 
 ### Shell completion
@@ -181,9 +181,9 @@ Because `.segel` files are encrypted and `.segel.toml` is plain metadata, coding
 
 ```yaml
 variables:
-  SEGEL_VERSION: "v0.2.0"
-  # Copy exact hash from https://github.com/kairxa/segel/releases/download/v0.2.0/SHA256SUMS
-  SEGEL_SHA256: "<sha256-of-segel_v0.2.0_linux_amd64>"
+  SEGEL_VERSION: "v0.2.1"
+  # Copy exact hash from https://github.com/kairxa/segel/releases/download/v0.2.1/SHA256SUMS
+  SEGEL_SHA256: "<sha256-of-segel_v0.2.1_linux_amd64>"
 
 .install-segel: &install-segel
   - curl -fsSL -o /usr/local/bin/segel "https://github.com/kairxa/segel/releases/download/${SEGEL_VERSION}/segel_${SEGEL_VERSION}_linux_amd64"

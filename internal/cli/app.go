@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the semantic version string (overrideable via -ldflags).
-var Version = "0.2.0"
+var Version = "0.2.1"
 
 // Exit codes (stable contract).
 const (
@@ -90,6 +90,7 @@ func mapErr(err error) error {
 	if errors.Is(err, crypto.ErrContextMismatch) ||
 		errors.Is(err, crypto.ErrTokenMismatch) ||
 		errors.Is(err, crypto.ErrPayloadTooLarge) ||
+		errors.Is(err, crypto.ErrInvalidPQEnvelope) ||
 		errors.Is(err, age.ErrIncorrectIdentity) {
 		return &ExitError{Code: ExitCryptoOrAuth, Err: err}
 	}

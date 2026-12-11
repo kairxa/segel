@@ -649,8 +649,12 @@ func (a *App) cmdEdit(args []string) error {
 	if err != nil {
 		return cryptoErr(err)
 	}
-	if _, err := crypto.InspectCiphertext(bytes.NewReader(newCT), int64(len(newCT))); err != nil {
+	insp, err := crypto.InspectCiphertext(bytes.NewReader(newCT), int64(len(newCT)))
+	if err != nil {
 		return cryptoErr(err)
+	}
+	if insp.StanzaCount != len(recipients) {
+		return cryptoErr(fmt.Errorf("sealed ciphertext stanza count (%d) != expected recipients (%d)", insp.StanzaCount, len(recipients)))
 	}
 	if err := fsutil.WriteAtomicRoot(root, repoRoot, relPath, newCT, 0644); err != nil {
 		return err
@@ -1305,6 +1309,13 @@ func (a *App) cmdMerge(args []string) error {
 	}, merged, recipients)
 	if err != nil {
 		return cryptoErr(err)
+	}
+	insp, err := crypto.InspectCiphertext(bytes.NewReader(newCT), int64(len(newCT)))
+	if err != nil {
+		return cryptoErr(err)
+	}
+	if insp.StanzaCount != len(recipients) {
+		return cryptoErr(fmt.Errorf("sealed ciphertext stanza count (%d) != expected recipients (%d)", insp.StanzaCount, len(recipients)))
 	}
 	if err := fsutil.WriteAtomicRoot(root, repoRoot, relPath, newCT, 0644); err != nil {
 		return err

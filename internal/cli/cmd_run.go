@@ -78,6 +78,9 @@ func (a *App) cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := dotenv.ValidateKeysSafe(entries, cfg.Run.AllowDangerousEnv); err != nil {
+		return err
+	}
 
 	// Build clean child environment: clone os.Environ(), strip SEGEL_KEY & SEGEL_IDENTITY_FILE!
 	baseEnv := os.Environ()
@@ -131,8 +134,10 @@ func (a *App) cmdRun(args []string) error {
 		childEnv = append(childEnv, k+"="+envMap[k])
 	}
 
-	// Resolve binary path BEFORE wiping/consuming identity so an unresolvable command
-	// doesn't unnecessarily destroy SEGEL_IDENTITY_FILE before failing!
+	// Resolve binary path first so exit code 126/127 is preserved on failure
+	// (the deferred consumeNow still wipes SEGEL_IDENTITY_FILE on error, ignoring
+	// wipe errors to preserve 126/127), then explicitly consume before execve so
+	// any wipe/unlink failure aborts execution.
 	binPath, exitCode, err := proc.ResolveCommand(cmdArgs[0], envMap["PATH"])
 	if err != nil {
 		return &ExitError{Code: exitCode, Err: err}
@@ -188,6 +193,9 @@ func (a *App) cmdExport(args []string) error {
 
 	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, envFlag, extraFiles, loaded)
 	if err != nil {
+		return err
+	}
+	if err := dotenv.ValidateKeysSafe(entries, cfg.Run.AllowDangerousEnv); err != nil {
 		return err
 	}
 
@@ -333,9 +341,6 @@ func (a *App) decryptAndParseEnvEntries(repoRoot string, cfg *config.Config, env
 
 	entries, err := dotenv.ParseMultiple(payloads)
 	if err != nil {
-		return nil, err
-	}
-	if err := dotenv.ValidateKeysSafe(entries, cfg.Run.AllowDangerousEnv); err != nil {
 		return nil, err
 	}
 	return entries, nil

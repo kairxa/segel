@@ -42,25 +42,11 @@ func (p *probeIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
 	return nil, age.ErrIncorrectIdentity
 }
 
-// InspectCiphertext performs a keyless, bounded-memory structural PQC check on
-// an age ciphertext stream. If totalSize < 0, r is read up to MaxAgeHeaderBytes+1
-// and totalSize is set from the bytes read. When totalSize >= 0, enforces that
-// totalSize is consistent with the bytes actually read from r.
-func InspectCiphertext(r io.Reader, totalSize int64) (*StanzaReport, error) {
-	prefix, err := io.ReadAll(io.LimitReader(r, MaxAgeHeaderBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read ciphertext header prefix: %w", err)
-	}
-	if totalSize < 0 {
-		totalSize = int64(len(prefix))
-	} else {
-		if totalSize < int64(len(prefix)) {
-			return nil, fmt.Errorf("declared size (%d) is smaller than bytes read (%d)", totalSize, len(prefix))
-		}
-		if len(prefix) <= MaxAgeHeaderBytes && totalSize != int64(len(prefix)) {
-			return nil, fmt.Errorf("declared size (%d) does not match actual stream length (%d)", totalSize, len(prefix))
-		}
-	}
+// inspectAgeHeaderPrefix validates a bounded ciphertext prefix containing the
+// binary age v1 header: rejects armor/plaintext, enforces canonical header
+// framing within MaxAgeHeaderBytes, caps stanza count to [1, MaxEnvRecipients],
+// and verifies every stanza is a strict mlkem768x25519 hybrid PQ stanza.
+func inspectAgeHeaderPrefix(prefix []byte) (*StanzaReport, error) {
 	if len(prefix) == 0 {
 		return nil, errors.New("empty ciphertext")
 	}
@@ -82,22 +68,17 @@ func InspectCiphertext(r io.Reader, totalSize int64) (*StanzaReport, error) {
 		return nil, errors.New("non-canonical age header framing")
 	}
 
-	postHeader := totalSize - int64(len(extracted))
-	if postHeader < MinPostHeaderBytes {
-		return nil, fmt.Errorf("age payload too small (%d bytes after header, minimum %d)", postHeader, MinPostHeaderBytes)
-	}
-	if len(prefix) <= MaxAgeHeaderBytes && int64(len(prefix))-int64(len(extracted)) < MinPostHeaderBytes {
-		return nil, fmt.Errorf("age payload too small (%d bytes after header, minimum %d)", int64(len(prefix))-int64(len(extracted)), MinPostHeaderBytes)
-	}
-
 	probe := &probeIdentity{}
-	_, decErr := age.Decrypt(bytes.NewReader(prefix), probe)
+	_, decErr := age.DecryptHeader(extracted, probe)
 	var noMatch *age.NoIdentityMatchError
 	if !errors.As(decErr, &noMatch) {
 		return nil, fmt.Errorf("age header inspection failed: %w", decErr)
 	}
 	if len(probe.stanzas) == 0 {
 		return nil, errors.New("age header contains zero recipient stanzas")
+	}
+	if len(probe.stanzas) > MaxEnvRecipients {
+		return nil, fmt.Errorf("age header contains %d recipient stanzas (maximum %d)", len(probe.stanzas), MaxEnvRecipients)
 	}
 
 	strictB64 := base64.RawStdEncoding.Strict()
@@ -121,8 +102,44 @@ func InspectCiphertext(r io.Reader, totalSize int64) (*StanzaReport, error) {
 	}
 
 	return &StanzaReport{
-		StanzaCount:     len(probe.stanzas),
-		HeaderBytes:     len(extracted),
-		PostHeaderBytes: postHeader,
+		StanzaCount: len(probe.stanzas),
+		HeaderBytes: len(extracted),
 	}, nil
+}
+
+// InspectCiphertext performs a keyless, bounded-memory structural PQC check on
+// an age ciphertext stream. If totalSize < 0, r is read up to MaxAgeHeaderBytes+1
+// and totalSize is set from the bytes read (when len(prefix) > MaxAgeHeaderBytes,
+// StanzaReport.PostHeaderBytes is a lower bound). When totalSize >= 0, enforces
+// that totalSize is consistent with the bytes actually read from r.
+func InspectCiphertext(r io.Reader, totalSize int64) (*StanzaReport, error) {
+	prefix, err := io.ReadAll(io.LimitReader(r, MaxAgeHeaderBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read ciphertext header prefix: %w", err)
+	}
+	if totalSize < 0 {
+		totalSize = int64(len(prefix))
+	} else {
+		if totalSize < int64(len(prefix)) {
+			return nil, fmt.Errorf("declared size (%d) is smaller than bytes read (%d)", totalSize, len(prefix))
+		}
+		if len(prefix) <= MaxAgeHeaderBytes && totalSize != int64(len(prefix)) {
+			return nil, fmt.Errorf("declared size (%d) does not match actual stream length (%d)", totalSize, len(prefix))
+		}
+	}
+
+	rep, err := inspectAgeHeaderPrefix(prefix)
+	if err != nil {
+		return nil, err
+	}
+
+	postHeader := totalSize - int64(rep.HeaderBytes)
+	if postHeader < MinPostHeaderBytes {
+		return nil, fmt.Errorf("age payload too small (%d bytes after header, minimum %d)", postHeader, MinPostHeaderBytes)
+	}
+	if len(prefix) <= MaxAgeHeaderBytes && int64(len(prefix))-int64(rep.HeaderBytes) < MinPostHeaderBytes {
+		return nil, fmt.Errorf("age payload too small (%d bytes after header, minimum %d)", int64(len(prefix))-int64(rep.HeaderBytes), MinPostHeaderBytes)
+	}
+	rep.PostHeaderBytes = postHeader
+	return rep, nil
 }

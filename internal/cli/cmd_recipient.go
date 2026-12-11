@@ -408,6 +408,9 @@ func collectUpstreamRotationChecklist(repoRoot string, curCfg *config.Config, ta
 			sf, derr := crypto.Open(inF, id, maxPayload)
 			_ = inF.Close()
 			if derr != nil {
+				if !errors.Is(derr, age.ErrIncorrectIdentity) {
+					fileSet[f.Path+" (unverifiable envelope — rotate all keys in this file)"] = struct{}{}
+				}
 				continue
 			}
 			expected := crypto.ExpectedContext{
@@ -424,6 +427,8 @@ func collectUpstreamRotationChecklist(repoRoot string, curCfg *config.Config, ta
 						keySet[e.Key] = struct{}{}
 					}
 				}
+			} else {
+				fileSet[f.Path+" (unverifiable envelope — rotate all keys in this file)"] = struct{}{}
 			}
 			clear(sf.Payload)
 		}
@@ -508,6 +513,9 @@ func collectUpstreamRotationChecklist(repoRoot string, curCfg *config.Config, ta
 			}
 			sf, oerr := crypto.Open(bytes.NewReader(blob), id, maxPayload)
 			if oerr != nil {
+				if !errors.Is(oerr, age.ErrIncorrectIdentity) {
+					fileSet[relPath+" (unverifiable envelope — rotate all keys in this file)"] = struct{}{}
+				}
 				continue
 			}
 			// Verify historical context against `<rev>:.segel.toml`!
@@ -525,6 +533,8 @@ func collectUpstreamRotationChecklist(repoRoot string, curCfg *config.Config, ta
 						keySet[e.Key] = struct{}{}
 					}
 				}
+			} else {
+				fileSet[relPath+" (unverifiable envelope — rotate all keys in this file)"] = struct{}{}
 			}
 			clear(sf.Payload)
 		}

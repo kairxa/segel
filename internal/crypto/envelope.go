@@ -41,9 +41,10 @@ const (
 )
 
 var (
-	ErrPayloadTooLarge = errors.New("decrypted payload exceeds --max-size limit")
-	ErrContextMismatch = errors.New("sealed file context verification failed")
-	ErrTokenMismatch   = errors.New("environment capability token mismatch")
+	ErrPayloadTooLarge   = errors.New("decrypted payload exceeds --max-size limit")
+	ErrContextMismatch   = errors.New("sealed file context verification failed")
+	ErrTokenMismatch     = errors.New("environment capability token mismatch")
+	ErrInvalidPQEnvelope = errors.New("invalid or non-PQ age envelope")
 
 	reHex32   = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	reHex64   = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -340,28 +341,56 @@ func readBoundedHeaderLine(br *bufio.Reader) ([]byte, error) {
 	}
 }
 
-// Open decrypts r using id, strictly reading the entire age STREAM to io.EOF
-// before returning any bytes. Header line is bounded to MaxHeaderBytes and
-// post-'\n' payload is bounded to maxPayloadBytes (default 16 MiB if <= 0).
-func Open(r io.Reader, id *age.HybridIdentity, maxPayloadBytes int64) (*SealedFile, error) {
+// openVerifiedHeader validates binary PQ-only age header framing before
+// decrypting with id, parses the authenticated SEGEL-V1 inner header, and
+// enforces outer stanza-count parity with inner hdr.Rcpt. It reads r in a
+// single sequential pass so non-seekable streams and io.TeeReader hashing work.
+func openVerifiedHeader(r io.Reader, id *age.HybridIdentity) (Header, *bufio.Reader, error) {
 	if id == nil {
-		return nil, errors.New("nil identity")
-	}
-	if maxPayloadBytes <= 0 {
-		maxPayloadBytes = DefaultMaxPayloadBytes
+		return Header{}, nil, errors.New("nil identity")
 	}
 
-	dec, err := age.Decrypt(r, id)
+	prefix, err := io.ReadAll(io.LimitReader(r, MaxAgeHeaderBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("age decrypt: %w", err)
+		return Header{}, nil, fmt.Errorf("read ciphertext header prefix: %w", err)
+	}
+	rep, err := inspectAgeHeaderPrefix(prefix)
+	if err != nil {
+		return Header{}, nil, fmt.Errorf("%w: %v (restore from a known-good commit with 'git checkout <rev> -- <path>')", ErrInvalidPQEnvelope, err)
+	}
+
+	stream := io.MultiReader(bytes.NewReader(prefix), r)
+	dec, err := age.Decrypt(stream, id)
+	if err != nil {
+		return Header{}, nil, fmt.Errorf("age decrypt: %w", err)
 	}
 	br := bufio.NewReaderSize(dec, 64*1024)
 
 	line, err := readBoundedHeaderLine(br)
 	if err != nil {
-		return nil, err
+		return Header{}, nil, err
 	}
 	hdr, err := ParseHeaderLine(line)
+	if err != nil {
+		return Header{}, nil, err
+	}
+	if rep.StanzaCount != len(hdr.Rcpt) {
+		return Header{}, nil, fmt.Errorf("%w: outer PQ stanza count (%d) does not match inner header rcpt count (%d); restore from a known-good commit with 'git checkout <rev> -- <path>'",
+			ErrContextMismatch, rep.StanzaCount, len(hdr.Rcpt))
+	}
+	return hdr, br, nil
+}
+
+// Open decrypts r using id, strictly enforcing PQ-only stanza framing, outer/inner
+// stanza-count parity, and reading the entire age STREAM to io.EOF before returning
+// any bytes. Header line is bounded to MaxHeaderBytes and post-'\n' payload is
+// bounded to maxPayloadBytes (default 16 MiB if <= 0).
+func Open(r io.Reader, id *age.HybridIdentity, maxPayloadBytes int64) (*SealedFile, error) {
+	if maxPayloadBytes <= 0 {
+		maxPayloadBytes = DefaultMaxPayloadBytes
+	}
+
+	hdr, br, err := openVerifiedHeader(r, id)
 	if err != nil {
 		return nil, err
 	}
@@ -423,20 +452,9 @@ func OpenToFile(r io.Reader, id *age.HybridIdentity, expected ExpectedContext, d
 		return &sf.Header, diff, nil
 	}
 
-	// Streaming path for --max-size > 16 MiB: authenticate header & context BEFORE any filesystem mutation.
-	if id == nil {
-		return nil, RcptDiff{}, errors.New("nil identity")
-	}
-	dec, err := age.Decrypt(r, id)
-	if err != nil {
-		return nil, RcptDiff{}, fmt.Errorf("age decrypt: %w", err)
-	}
-	br := bufio.NewReaderSize(dec, 64*1024)
-	line, err := readBoundedHeaderLine(br)
-	if err != nil {
-		return nil, RcptDiff{}, err
-	}
-	hdr, err := ParseHeaderLine(line)
+	// Streaming path for --max-size > 16 MiB: authenticate PQ framing, header,
+	// stanza-count parity, and context BEFORE any filesystem mutation.
+	hdr, br, err := openVerifiedHeader(r, id)
 	if err != nil {
 		return nil, RcptDiff{}, err
 	}

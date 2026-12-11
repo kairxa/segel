@@ -11,6 +11,7 @@ var dangerousExactKeys = map[string]struct{}{
 	"BASH_ENV":        {},
 	"BASHOPTS":        {},
 	"ENV":             {},
+	"FPATH":           {},
 	"HOME":            {},
 	"IFS":             {},
 	"PATH":            {},
@@ -28,47 +29,91 @@ var dangerousExactKeys = map[string]struct{}{
 	"LESSOPEN":        {},
 	"LESSCLOSE":       {},
 	"BROWSER":         {},
-	// Dynamic linker / glibc / OpenSSL / CA trust
-	"GCONV_PATH":          {},
-	"GLIBC_TUNABLES":      {},
-	"OPENSSL_CONF":        {},
-	"OPENSSL_ENGINES":     {},
-	"SSLKEYLOGFILE":       {},
-	"SSL_CERT_FILE":       {},
-	"NODE_EXTRA_CA_CERTS": {},
+	"SUDO_ASKPASS":    {},
+	"SUDO_EDITOR":     {},
+	"SYSTEMD_EDITOR":  {},
+	"SYSTEMD_PAGER":   {},
+	// Dynamic linker / glibc / OpenSSL / TLS & CA trust / resolver hijack
+	"GCONV_PATH":                   {},
+	"GLIBC_TUNABLES":               {},
+	"HOSTALIASES":                  {},
+	"OPENSSL_CONF":                 {},
+	"OPENSSL_ENGINES":              {},
+	"OPENSSL_MODULES":              {},
+	"SSLKEYLOGFILE":                {},
+	"SSL_CERT_FILE":                {},
+	"SSL_CERT_DIR":                 {},
+	"CURL_CA_BUNDLE":               {},
+	"CURL_HOME":                    {},
+	"REQUESTS_CA_BUNDLE":           {},
+	"AWS_CA_BUNDLE":                {},
+	"PIP_CERT":                     {},
+	"PIP_TRUSTED_HOST":             {},
+	"PIP_CONFIG_FILE":              {},
+	"DENO_CERT":                    {},
+	"NODE_EXTRA_CA_CERTS":          {},
+	"NODE_TLS_REJECT_UNAUTHORIZED": {},
+	"PYTHONHTTPSVERIFY":            {},
 	// Language runtime & build-tool injection hooks
-	"NODE_OPTIONS":         {},
-	"NODE_PATH":            {},
-	"PYTHONSTARTUP":        {},
-	"PYTHONPATH":           {},
-	"PYTHONHOME":           {},
-	"PYTHONINSPECT":        {},
-	"PYTHONUSERBASE":       {},
-	"PYTHONWARNINGS":       {},
-	"PYTHONBREAKPOINT":     {},
-	"PERL5OPT":             {},
-	"PERL5LIB":             {},
-	"PERLLIB":              {},
-	"PERL5DB":              {},
-	"PHPRC":                {},
-	"PHP_INI_SCAN_DIR":     {},
-	"RUBYOPT":              {},
-	"RUBYLIB":              {},
-	"LUA_INIT":             {},
-	"LUA_PATH":             {},
-	"LUA_CPATH":            {},
-	"TCLLIBPATH":           {},
-	"R_PROFILE_USER":       {},
-	"JAVA_TOOL_OPTIONS":    {},
-	"_JAVA_OPTIONS":        {},
-	"JDK_JAVA_OPTIONS":     {},
-	"CLASSPATH":            {},
-	"MAVEN_OPTS":           {},
-	"GRADLE_OPTS":          {},
-	"SBT_OPTS":             {},
-	"GOFLAGS":              {},
-	"DOTNET_STARTUP_HOOKS": {},
-	// Git & SSH execution hooks
+	"NODE_OPTIONS":                        {},
+	"NODE_PATH":                           {},
+	"PYTHONSTARTUP":                       {},
+	"PYTHONPATH":                          {},
+	"PYTHONHOME":                          {},
+	"PYTHONINSPECT":                       {},
+	"PYTHONUSERBASE":                      {},
+	"PYTHONWARNINGS":                      {},
+	"PYTHONBREAKPOINT":                    {},
+	"PERL5OPT":                            {},
+	"PERL5LIB":                            {},
+	"PERLLIB":                             {},
+	"PERL5DB":                             {},
+	"PHPRC":                               {},
+	"PHP_INI_SCAN_DIR":                    {},
+	"RUBYOPT":                             {},
+	"RUBYLIB":                             {},
+	"LUA_INIT":                            {},
+	"LUA_PATH":                            {},
+	"LUA_CPATH":                           {},
+	"TCLLIBPATH":                          {},
+	"R_PROFILE_USER":                      {},
+	"JAVA_TOOL_OPTIONS":                   {},
+	"_JAVA_OPTIONS":                       {},
+	"JDK_JAVA_OPTIONS":                    {},
+	"CLASSPATH":                           {},
+	"MAVEN_OPTS":                          {},
+	"GRADLE_OPTS":                         {},
+	"SBT_OPTS":                            {},
+	"MAKEFILES":                           {},
+	"MAKEFLAGS":                           {},
+	"GNUMAKEFLAGS":                        {},
+	"CC":                                  {},
+	"CXX":                                 {},
+	"PKG_CONFIG":                          {},
+	"CGO_CFLAGS":                          {},
+	"CGO_CPPFLAGS":                        {},
+	"CGO_CXXFLAGS":                        {},
+	"CGO_LDFLAGS":                         {},
+	"GOFLAGS":                             {},
+	"GOENV":                               {},
+	"GOTOOLCHAIN":                         {},
+	"GOSUMDB":                             {},
+	"GONOSUMDB":                           {},
+	"GONOSUMCHECK":                        {},
+	"GOINSECURE":                          {},
+	"GOROOT":                              {},
+	"RUSTC":                               {},
+	"RUSTDOC":                             {},
+	"RUSTC_WRAPPER":                       {},
+	"RUSTC_WORKSPACE_WRAPPER":             {},
+	"RUSTFLAGS":                           {},
+	"CARGO_ENCODED_RUSTFLAGS":             {},
+	"CARGO_BUILD_RUSTC":                   {},
+	"CARGO_BUILD_RUSTFLAGS":               {},
+	"CARGO_BUILD_RUSTC_WRAPPER":           {},
+	"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER": {},
+	"DOTNET_STARTUP_HOOKS":                {},
+	// Git & SSH execution / TLS trust hooks
 	"GIT_CONFIG":          {},
 	"GIT_DIR":             {},
 	"GIT_WORK_TREE":       {},
@@ -84,6 +129,9 @@ var dangerousExactKeys = map[string]struct{}{
 	"GIT_PAGER":           {},
 	"GIT_EDITOR":          {},
 	"GIT_SEQUENCE_EDITOR": {},
+	"GIT_SSL_NO_VERIFY":   {},
+	"GIT_SSL_CAINFO":      {},
+	"GIT_SSL_CAPATH":      {},
 }
 
 var dangerousKeyPrefixes = []string{
@@ -91,12 +139,15 @@ var dangerousKeyPrefixes = []string{
 	"DYLD_",
 	"GIT_CONFIG_", // covers COUNT, KEY_*, VALUE_*, PARAMETERS, GLOBAL, SYSTEM, NOSYSTEM, etc.
 	"CORECLR_",    // covers PROFILER, PROFILER_PATH, ENABLE_PROFILING
+	"LUA_INIT_",   // Lua 5.2+ checks LUA_INIT_5_x before LUA_INIT
+	"LUA_PATH_",   // Lua 5.2+ checks LUA_PATH_5_x before LUA_PATH
+	"LUA_CPATH_",  // Lua 5.2+ checks LUA_CPATH_5_x before LUA_CPATH
 	"npm_config_", // npm script/lifecycle hook injection
 	"SEGEL_",
 }
 
-// IsDangerousKey reports whether key is blocked by the anti-RCE environment
-// variable denylist unless explicitly listed in allowlist.
+// IsDangerousKey reports whether key is blocked by the anti-RCE / TLS-trust
+// environment variable denylist unless explicitly listed in allowlist.
 func IsDangerousKey(key string, allowlist []string) bool {
 	if slices.Contains(allowlist, key) {
 		return false
@@ -108,6 +159,12 @@ func IsDangerousKey(key string, allowlist []string) bool {
 		if strings.HasPrefix(key, prefix) {
 			return true
 		}
+	}
+	// Cargo executes CARGO_TARGET_<triple>_LINKER and CARGO_TARGET_<triple>_RUNNER
+	// directly while CARGO_TARGET_DIR is a harmless build directory override.
+	if strings.HasPrefix(key, "CARGO_TARGET_") &&
+		(strings.HasSuffix(key, "_LINKER") || strings.HasSuffix(key, "_RUNNER")) {
+		return true
 	}
 	// npm treats npm_config_* case-insensitively when scanning process.env.
 	if strings.HasPrefix(strings.ToLower(key), "npm_config_") {
