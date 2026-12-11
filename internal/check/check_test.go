@@ -218,14 +218,15 @@ func TestCheckHappyPathAndDecryptAndTOCTOU(t *testing.T) {
 	mustGit(t, fx.dir, "reset", "HEAD", "--", "orphan.segel")
 	_ = os.Remove(filepath.Join(fx.dir, "orphan.segel"))
 
-	_ = os.WriteFile(filepath.Join(fx.dir, ".env.prod.SEGEL"), []byte("RAW_SECRET=1\n"), 0644)
-	mustGit(t, fx.dir, "add", ".env.prod.SEGEL")
+	// Use a distinct name from `.env.prod.segel` so case-insensitive APFS does not collide with the existing tracked entry.
+	_ = os.WriteFile(filepath.Join(fx.dir, "extra.SEGEL"), []byte("RAW_SECRET=1\n"), 0644)
+	mustGit(t, fx.dir, "add", "extra.SEGEL")
 	res, _ = Run(Options{RepoRoot: fx.dir, Mode: ModeStaged})
 	if res.OK() {
 		t.Fatal("expected uppercase .SEGEL file to fail")
 	}
-	mustGit(t, fx.dir, "reset", "HEAD", "--", ".env.prod.SEGEL")
-	_ = os.Remove(filepath.Join(fx.dir, ".env.prod.SEGEL"))
+	mustGit(t, fx.dir, "reset", "HEAD", "--", "extra.SEGEL")
+	_ = os.Remove(filepath.Join(fx.dir, "extra.SEGEL"))
 
 	// 6b. Case-insensitive counterpart to managed file blocked!
 	_ = os.WriteFile(filepath.Join(fx.dir, ".ENV.PROD"), []byte("LEAK=1\n"), 0644)
