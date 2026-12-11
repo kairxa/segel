@@ -125,6 +125,32 @@ segel recipient remove bob --all
 segel rekey -e prod
 ```
 
+## Separate Identities for Dev vs. Prod (Recommended)
+
+You can keep day-to-day `dev`/`staging` work zero-prompt while protecting `prod` behind a separate passphrase-locked key — so local coding agents, dev dependencies, or an accidental leak of your default `~/.config/segel/identity.key` can never decrypt `prod`:
+
+```sh
+# 1. Keep the default key unencrypted for dev/staging, and generate a passphrase-protected prod key
+segel keygen
+segel keygen --passphrase -o ~/.config/segel/prod.key
+
+# 2. Scope each key to its environments (e.g., when onboarding a teammate)
+segel recipient add alice      "$(cat ~/.config/segel/identity.pub)" --role human --env dev,staging
+segel recipient add alice-prod "$(cat ~/.config/segel/prod.pub)"     --role human --env prod
+
+# Or, if `alice` was already added to `prod` by `segel init`:
+#   segel recipient add alice-prod "$(cat ~/.config/segel/prod.pub)" --role human --env prod
+#   git commit -am "chore: add alice-prod key to prod"   # (or pass --allow-dirty below)
+#   segel -i ~/.config/segel/prod.key recipient remove alice --env prod
+
+# 3. Daily usage: dev stays automatic; prod requires explicit `-i` + passphrase
+segel run -e dev -- npm run dev
+segel -i ~/.config/segel/prod.key edit .env.prod.segel
+
+# Optional shell alias for prod operations:
+alias segel-prod='segel -i ~/.config/segel/prod.key'
+```
+
 ## Where to Run `segel run` (Local, CI, Docker & VPS)
 
 `segel run` replaces itself via `execve` with your command after decrypting secrets into memory, and strips `SEGEL_KEY`/`SEGEL_IDENTITY_FILE` from the child environment. You only ever provision **one** private key per machine/environment:
