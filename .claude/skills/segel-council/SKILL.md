@@ -34,8 +34,9 @@ Run two fresh, independent, read-only reviewers from **two distinct frontier mod
 ### 3. Pre-Merge Code & Crypto/Security Review
 - Score findings by severity x likelihood; any data-loss, plaintext-leak, key-handling, or crypto flaw blocks.
 - For cryptographic formats, key wrapping, KDFs, secret zeroization, Git hooks/filters, or CI credential paths, run a dedicated adversarial read-only review in a fresh independent reviewer context before landing.
+- Every reviewer MUST return an explicit numeric score (`/10`) plus an explicit verdict (`land now` or `fix first`).
 - **Round 1 -> Fix -> Round 2 scoped re-check:** Fix every blocker and cheap high-value finding, add targeted regression tests, then run a fast scoped R2 check on the fixed items only.
-- **Exit:** Both models return **`land now`** with zero blockers.
+- **Exit:** Both models **>= 8.5 / 10** AND return **`land now`** with zero blockers.
 
 ## Guardrails
 

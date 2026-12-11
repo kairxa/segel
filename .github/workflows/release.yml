@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run full test suite before releasing
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build static binaries and tarballs
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          mkdir -p dist
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="dist/stage_${GOOS}_${GOARCH}"
+            mkdir -p "${STAGE}"
+
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath \
+              -ldflags="-s -w -X github.com/kairxa/segel/internal/cli.Version=${VERSION}" \
+              -o "${STAGE}/segel" ./cmd/segel
+
+            cp LICENSE THIRD_PARTY_LICENSES README.md "${STAGE}/"
+            tar -C "${STAGE}" -czf "dist/segel_${TAG}_${GOOS}_${GOARCH}.tar.gz" \
+              segel LICENSE THIRD_PARTY_LICENSES README.md
+
+            # Also publish raw static Linux binaries for direct curl+sha256sum CI installs.
+            if [ "${GOOS}" = "linux" ]; then
+              cp "${STAGE}/segel" "dist/segel_${TAG}_${GOOS}_${GOARCH}"
+            fi
+
+            rm -rf "${STAGE}"
+          done
+
+          (cd dist && sha256sum segel_* > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/segel_*.tar.gz
+            dist/segel_*_linux_*
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" dist/* \
+            --title "segel ${TAG}" \
+            --generate-notes

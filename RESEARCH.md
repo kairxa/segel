@@ -9,6 +9,6 @@ Challenge the need for external secret managers / manual GitLab CI/CD variable d
 3. **Encryption model:**
    - Single shared key vs. multi-recipient key wrapping (developer SSH/`age` keys + CI deploy key).
    - Value-only encryption (diff-friendly `KEY=ENC[...]`) vs. whole-file encryption (for binary/raw secret files).
-   - What (if anything) to reuse from `/home/kairxa/PROJEKT/kairxa/kalem/crates/kalem-sync-crypto/` (sans-IO `XChaCha20-Poly1305` STREAM + `Argon2id` + `zeroize`) vs. standard `age`/X25519 recipient wrapping.
+   - What (if anything) to reuse from a custom `XChaCha20-Poly1305` STREAM + `Argon2id` envelope vs. standard `age`/hybrid PQ recipient wrapping.
 4. **Git pipeline safety:** Clean/smudge filters vs. explicit ciphertext-at-rest + fail-closed pre-commit hook + GitLab CI plaintext-leak check.
 5. **Licensing:** Choose license upfront (MIT / Apache-2.0 / GPL) before borrowing code from Kalem.

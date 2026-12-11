@@ -1,0 +1,608 @@
+//go:build unix
+
+package crypto
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+
+	"filippo.io/age"
+	"filippo.io/age/armor"
+	"github.com/kairxa/segel/internal/fsutil"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	DefaultScryptWorkFactor = 18
+	MaxScryptWorkFactor     = 22
+	MaxIdentityFileBytes    = 64 * 1024
+)
+
+var reDevFD = regexp.MustCompile(`^(/dev/fd|/proc/self/fd)/[0-9]+$`)
+
+// ErrInterrupted is returned when interactive passphrase entry is interrupted
+// by SIGINT or SIGTERM, allowing callers to run deferred cleanup cleanly.
+type ErrInterrupted struct {
+	Signal syscall.Signal
+}
+
+func (e ErrInterrupted) Error() string {
+	return fmt.Sprintf("interrupted by signal %v", e.Signal)
+}
+
+func (e ErrInterrupted) ExitCode() int {
+	if e.Signal == syscall.SIGTERM {
+		return 143
+	}
+	return 130
+}
+
+// IdentitySource tracks where a loaded identity came from.
+type IdentitySource string
+
+const (
+	SourceFlag    IdentitySource = "flag"
+	SourceEnvFile IdentitySource = "env_file"
+	SourceEnvKey  IdentitySource = "env_key"
+	SourceDefault IdentitySource = "default"
+)
+
+// LoadedIdentity holds a parsed hybrid PQ identity plus provenance metadata.
+type LoadedIdentity struct {
+	Identity  *age.HybridIdentity
+	Source    IdentitySource
+	Path      string // non-empty for file-backed identities
+	IsDevFD   bool
+	Encrypted bool
+}
+
+// ResolveOptions controls identity discovery and passphrase prompting.
+type ResolveOptions struct {
+	FlagPath    string
+	StrictPerms bool
+	WarnWriter  io.Writer
+	// PassphraseFunc overrides interactive /dev/tty prompting (for tests).
+	PassphraseFunc func(prompt string) ([]byte, error)
+}
+
+// IsCI returns true when CI is set to "true" or "1".
+func IsCI() bool {
+	v := strings.TrimSpace(os.Getenv("CI"))
+	return v == "true" || v == "1"
+}
+
+// DefaultIdentityPath returns ${XDG_CONFIG_HOME:-~/.config}/segel/identity.key.
+func DefaultIdentityPath() (string, error) {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return filepath.Join(xdg, "segel", "identity.key"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".config", "segel", "identity.key"), nil
+}
+
+// PubPathForKey derives the companion public-key sidecar path from a key path.
+// E.g. ".../identity.key" -> ".../identity.pub"; ".../foo" -> ".../foo.pub".
+func PubPathForKey(keyPath string) string {
+	if strings.HasSuffix(keyPath, ".key") {
+		return strings.TrimSuffix(keyPath, ".key") + ".pub"
+	}
+	return keyPath + ".pub"
+}
+
+// GenerateIdentity creates a new hybrid ML-KEM-768 + X25519 identity.
+func GenerateIdentity() (*age.HybridIdentity, error) {
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		return nil, fmt.Errorf("generate hybrid PQ identity: %w", err)
+	}
+	return id, nil
+}
+
+// SaveIdentity atomically saves id to keyPath (0600) and its public key to
+// PubPathForKey(keyPath) (0644). When overwrite is false, refuses to overwrite
+// an existing keyPath. If passphrase != "", keyPath is written as standard age
+// scrypt ciphertext (workFactor defaults to 18; values > MaxScryptWorkFactor
+// are rejected so Segel never writes an unloadable key). Never chmods
+// pre-existing parent directories.
+func SaveIdentity(keyPath string, id *age.HybridIdentity, passphrase string, workFactor int, overwrite bool) error {
+	if id == nil {
+		return errors.New("nil identity")
+	}
+	if !overwrite {
+		if _, err := os.Lstat(keyPath); err == nil {
+			return fmt.Errorf("identity file %q already exists (refusing to overwrite)", keyPath)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("lstat %q: %w", keyPath, err)
+		}
+	}
+
+	parentDir := filepath.Dir(keyPath)
+	_, parentErr := os.Lstat(parentDir)
+	parentExisted := parentErr == nil
+	if err := os.MkdirAll(parentDir, 0700); err != nil {
+		return fmt.Errorf("create identity dir: %w", err)
+	}
+	if !parentExisted {
+		// Only tighten permissions on directories created by this call (never chmod $HOME or /tmp).
+		_ = os.Chmod(parentDir, 0700)
+	}
+
+	plain := []byte(id.String() + "\n")
+	defer clear(plain)
+
+	var keyBytes []byte
+	if passphrase != "" {
+		if workFactor <= 0 {
+			workFactor = DefaultScryptWorkFactor
+		}
+		if workFactor > MaxScryptWorkFactor {
+			return fmt.Errorf("scrypt work factor %d exceeds maximum allowed (%d)", workFactor, MaxScryptWorkFactor)
+		}
+		r, err := age.NewScryptRecipient(passphrase)
+		if err != nil {
+			return fmt.Errorf("init scrypt recipient: %w", err)
+		}
+		r.SetWorkFactor(workFactor)
+		var buf bytes.Buffer
+		w, err := age.Encrypt(&buf, r)
+		if err != nil {
+			return fmt.Errorf("scrypt encrypt identity: %w", err)
+		}
+		if _, err := w.Write(plain); err != nil {
+			return fmt.Errorf("write scrypt identity: %w", err)
+		}
+		if err := w.Close(); err != nil {
+			return fmt.Errorf("close scrypt identity: %w", err)
+		}
+		keyBytes = buf.Bytes()
+	} else {
+		keyBytes = plain
+	}
+
+	if err := fsutil.WriteAtomicExternal(keyPath, keyBytes, 0600); err != nil {
+		return fmt.Errorf("write identity key: %w", err)
+	}
+	pubPath := PubPathForKey(keyPath)
+	pubBytes := []byte(id.Recipient().String() + "\n")
+	if err := fsutil.WriteAtomicExternal(pubPath, pubBytes, 0644); err != nil {
+		return fmt.Errorf("write public key sidecar: %w", err)
+	}
+	return nil
+}
+
+// readSidecarPub safely opens pubPath without following symlinks or blocking on
+// FIFOs, verifies S_IFREG, and caps reads at MaxIdentityFileBytes. Returns
+// (pubKey, true, nil) if present, ("", false, nil) ONLY on ENOENT, and fails
+// closed on all other errors (ELOOP, FIFO, EACCES, oversize, invalid key).
+func readSidecarPub(pubPath string) (string, bool, error) {
+	fd, err := unix.Open(pubPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return "", false, nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return "", false, fmt.Errorf("refusing symlink public key sidecar %q: %w", pubPath, err)
+		}
+		return "", false, fmt.Errorf("open public key sidecar %q: %w", pubPath, err)
+	}
+	f := os.NewFile(uintptr(fd), pubPath)
+	defer f.Close()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return "", false, fmt.Errorf("fstat public key sidecar %q: %w", pubPath, err)
+	}
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		return "", false, fmt.Errorf("public key sidecar %q is not a regular file", pubPath)
+	}
+	_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFL, unix.O_RDONLY)
+
+	raw, err := readBoundedIdentity(f)
+	if err != nil {
+		return "", false, fmt.Errorf("read public key sidecar %q: %w", pubPath, err)
+	}
+	pub := strings.TrimSpace(string(raw))
+	r, err := age.ParseHybridRecipient(pub)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid public key in sidecar %q: %w", pubPath, err)
+	}
+	return r.String(), true, nil
+}
+
+// ReadPublicKey returns the public key for keyPath. If keyPath is unencrypted,
+// loads and cross-checks it against the companion .pub sidecar (if present) so
+// a stale .pub is never silently trusted. If keyPath is passphrase-protected,
+// returns the safely verified companion .pub without prompting.
+func ReadPublicKey(keyPath string) (string, error) {
+	if !reDevFD.MatchString(keyPath) {
+		pubStr, hasSidecar, err := readSidecarPub(PubPathForKey(keyPath))
+		if err != nil {
+			return "", err
+		}
+		// Inspect keyPath without prompting: if unencrypted, cross-check; if encrypted, use sidecar.
+		var prompted bool
+		loaded, lerr := LoadIdentityFromFile(keyPath, SourceFlag, ResolveOptions{
+			PassphraseFunc: func(string) ([]byte, error) {
+				prompted = true
+				return nil, errors.New("passphrase required")
+			},
+		})
+		if lerr == nil {
+			return loaded.Identity.Recipient().String(), nil
+		}
+		if prompted && hasSidecar {
+			return pubStr, nil
+		}
+		if errors.Is(lerr, syscall.ENOENT) && hasSidecar {
+			return pubStr, nil
+		}
+		if prompted && !hasSidecar {
+			return "", fmt.Errorf("identity %q is passphrase-protected and companion %q is missing", keyPath, PubPathForKey(keyPath))
+		}
+		return "", lerr
+	}
+	loaded, err := LoadIdentityFromFile(keyPath, SourceFlag, ResolveOptions{
+		PassphraseFunc: func(string) ([]byte, error) {
+			return nil, fmt.Errorf("identity %q is passphrase-protected", keyPath)
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return loaded.Identity.Recipient().String(), nil
+}
+
+// ResolveIdentity locates and loads the active hybrid PQ identity according to
+// precedence: --identity > SEGEL_IDENTITY_FILE > SEGEL_KEY > default keyfile.
+func ResolveIdentity(opts ResolveOptions) (*LoadedIdentity, error) {
+	if opts.FlagPath != "" {
+		return LoadIdentityFromFile(opts.FlagPath, SourceFlag, opts)
+	}
+	if envFile := os.Getenv("SEGEL_IDENTITY_FILE"); envFile != "" {
+		return LoadIdentityFromFile(envFile, SourceEnvFile, opts)
+	}
+	if envKey := os.Getenv("SEGEL_KEY"); envKey != "" {
+		id, err := ParseHybridIdentityText([]byte(strings.TrimSpace(envKey)))
+		if err != nil {
+			return nil, fmt.Errorf("invalid SEGEL_KEY: %w", err)
+		}
+		return &LoadedIdentity{
+			Identity: id,
+			Source:   SourceEnvKey,
+		}, nil
+	}
+	defPath, err := DefaultIdentityPath()
+	if err != nil {
+		return nil, err
+	}
+	return LoadIdentityFromFile(defPath, SourceDefault, opts)
+}
+
+// LoadIdentityFromFile reads, permission-checks, optionally decrypts (scrypt),
+// parses, and cross-checks a hybrid PQ identity file.
+func LoadIdentityFromFile(path string, src IdentitySource, opts ResolveOptions) (*LoadedIdentity, error) {
+	isFD := reDevFD.MatchString(path) // Checked on UNCLEANED path string!
+
+	var raw []byte
+	if isFD {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("open fd identity %q: %w", path, err)
+		}
+		defer f.Close()
+		raw, err = readBoundedIdentity(f)
+		if err != nil {
+			return nil, fmt.Errorf("read fd identity %q: %w", path, err)
+		}
+	} else {
+		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		if err != nil {
+			if errors.Is(err, syscall.ELOOP) {
+				return nil, fmt.Errorf("refusing symlink identity file %q: %w", path, err)
+			}
+			return nil, fmt.Errorf("open identity file %q: %w", path, err)
+		}
+		f := os.NewFile(uintptr(fd), path)
+		defer f.Close()
+
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return nil, fmt.Errorf("fstat identity file %q: %w", path, err)
+		}
+		if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+			return nil, fmt.Errorf("identity file %q is not a regular file", path)
+		}
+		_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFL, unix.O_RDONLY)
+
+		euid := os.Geteuid()
+		if euid != 0 && int(st.Uid) != euid {
+			return nil, fmt.Errorf("identity file %q is owned by uid %d, expected %d", path, st.Uid, euid)
+		}
+		perm := st.Mode & 0777
+		if perm&0022 != 0 {
+			return nil, fmt.Errorf("refusing group/world-writable identity file %q (mode %04o; run chmod 0600)", path, perm)
+		}
+		if perm&0044 != 0 {
+			if IsCI() && !opts.StrictPerms {
+				if opts.WarnWriter != nil {
+					fmt.Fprintf(opts.WarnWriter, "segel: warning: identity file %q has permissive mode %04o in CI\n", path, perm)
+				}
+			} else {
+				return nil, fmt.Errorf("refusing group/world-readable identity file %q (mode %04o; run chmod 0600)", path, perm)
+			}
+		}
+
+		raw, err = readBoundedIdentity(f)
+		if err != nil {
+			return nil, fmt.Errorf("read identity file %q: %w", path, err)
+		}
+	}
+	defer clear(raw)
+
+	var plain []byte
+	encrypted := false
+	trimmed := bytes.TrimSpace(raw)
+	switch {
+	case bytes.HasPrefix(raw, []byte("age-encryption.org/v1\n")):
+		encrypted = true
+		var err error
+		plain, err = decryptScryptIdentity(bytes.NewReader(raw), path, opts)
+		if err != nil {
+			return nil, err
+		}
+	case bytes.HasPrefix(trimmed, []byte(armor.Header)):
+		encrypted = true
+		var err error
+		plain, err = decryptScryptIdentity(armor.NewReader(bytes.NewReader(trimmed)), path, opts)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		plain = raw
+	}
+	if encrypted {
+		defer clear(plain)
+	}
+
+	id, err := ParseHybridIdentityText(plain)
+	if err != nil {
+		return nil, fmt.Errorf("parse identity %q: %w", path, err)
+	}
+
+	// Safely cross-check sibling .pub sidecar if present (fail closed on symlink/FIFO/read error).
+	if !isFD {
+		pubPath := PubPathForKey(path)
+		pubStr, exists, serr := readSidecarPub(pubPath)
+		if serr != nil {
+			return nil, serr
+		}
+		if exists && pubStr != id.Recipient().String() {
+			return nil, fmt.Errorf("identity %q public key does not match companion sidecar %q", path, pubPath)
+		}
+	}
+
+	return &LoadedIdentity{
+		Identity:  id,
+		Source:    src,
+		Path:      path,
+		IsDevFD:   isFD,
+		Encrypted: encrypted,
+	}, nil
+}
+
+func readBoundedIdentity(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, MaxIdentityFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxIdentityFileBytes {
+		clear(b)
+		return nil, fmt.Errorf("identity file exceeds %d bytes", MaxIdentityFileBytes)
+	}
+	return b, nil
+}
+
+func decryptScryptIdentity(r io.Reader, path string, opts ResolveOptions) ([]byte, error) {
+	promptFn := opts.PassphraseFunc
+	if promptFn == nil {
+		promptFn = ReadPassphraseTTY
+	}
+	passBytes, err := promptFn(fmt.Sprintf("Enter passphrase for %s: ", path))
+	if err != nil {
+		return nil, fmt.Errorf("read passphrase: %w", err)
+	}
+	defer clear(passBytes)
+
+	scryptID, err := age.NewScryptIdentity(string(passBytes))
+	if err != nil {
+		return nil, fmt.Errorf("init scrypt identity: %w", err)
+	}
+	scryptID.SetMaxWorkFactor(MaxScryptWorkFactor)
+
+	dec, err := age.Decrypt(r, scryptID)
+	if err != nil {
+		return nil, fmt.Errorf("unlock passphrase-protected identity %q: %w", path, err)
+	}
+	plain, err := io.ReadAll(io.LimitReader(dec, MaxIdentityFileBytes+1))
+	if err != nil {
+		clear(plain)
+		return nil, fmt.Errorf("decrypt passphrase-protected identity %q: %w", path, err)
+	}
+	if len(plain) > MaxIdentityFileBytes {
+		clear(plain)
+		return nil, fmt.Errorf("decrypted identity exceeds %d bytes", MaxIdentityFileBytes)
+	}
+	return plain, nil
+}
+
+// ParseHybridIdentityText parses an unencrypted identity text (supporting blank
+// lines and '#' comment lines from age-keygen -pq) and enforces strictly ONE
+// hybrid PQ AGE-SECRET-KEY-PQ-1... identity (rejecting classical X25519 keys).
+func ParseHybridIdentityText(raw []byte) (*age.HybridIdentity, error) {
+	var found *age.HybridIdentity
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "AGE-SECRET-KEY-1") {
+			return nil, errors.New("classical X25519 identity is forbidden (hybrid PQ AGE-SECRET-KEY-PQ-1... required)")
+		}
+		id, err := age.ParseHybridIdentity(line)
+		if err != nil {
+			return nil, fmt.Errorf("invalid hybrid PQ identity line: %w", err)
+		}
+		if found != nil {
+			return nil, errors.New("identity file must contain strictly one AGE-SECRET-KEY-PQ-1... key")
+		}
+		found = id
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if found == nil {
+		return nil, errors.New("no AGE-SECRET-KEY-PQ-1... identity found")
+	}
+	return found, nil
+}
+
+// ReadPassphraseTTY prompts securely on /dev/tty with ECHO disabled (keeping
+// ICANON and ISIG enabled so Backspace and Ctrl-C work natively). Uses
+// unix.Poll with a wakeup self-pipe so SIGINT/SIGTERM immediately interrupts
+// the read without closing tty from another goroutine, restores termios on the
+// main goroutine before closing tty, and returns ErrInterrupted cleanly.
+func ReadPassphraseTTY(prompt string) ([]byte, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open /dev/tty for passphrase prompt: %w", err)
+	}
+	defer tty.Close()
+
+	fd := int(tty.Fd())
+	oldTermios, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
+	if err != nil {
+		return nil, fmt.Errorf("get terminal attributes: %w", err)
+	}
+	noEcho := *oldTermios
+	noEcho.Lflag &^= unix.ECHO
+	noEcho.Lflag |= unix.ICANON | unix.ISIG
+	if err := unix.IoctlSetTermios(fd, ioctlWriteTermios, &noEcho); err != nil {
+		return nil, fmt.Errorf("disable terminal echo: %w", err)
+	}
+	defer func() {
+		_ = unix.IoctlSetTermios(fd, ioctlWriteTermios, oldTermios)
+	}()
+
+	_, _ = fmt.Fprint(tty, prompt)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	pw, err := readLineInterruptible(fd, sigCh)
+	_, _ = fmt.Fprintln(tty)
+	return pw, err
+}
+
+// readLineInterruptible reads a single line (capped at 4096 bytes) from fd
+// using unix.Poll + a wakeup self-pipe so signals on sigCh abort immediately
+// without touching fd from another goroutine.
+func readLineInterruptible(fd int, sigCh <-chan os.Signal) ([]byte, error) {
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("create wakeup pipe: %w", err)
+	}
+	defer wakeR.Close()
+	defer wakeW.Close()
+
+	doneCh := make(chan struct{})
+	goroutineDone := make(chan struct{})
+	var caughtSig syscall.Signal
+
+	go func() {
+		defer close(goroutineDone)
+		select {
+		case sig := <-sigCh:
+			if s, ok := sig.(syscall.Signal); ok {
+				caughtSig = s
+			} else {
+				caughtSig = syscall.SIGINT
+			}
+			_, _ = wakeW.Write([]byte{1})
+		case <-doneCh:
+		}
+	}()
+	defer func() {
+		if doneCh != nil {
+			close(doneCh)
+			<-goroutineDone
+		}
+	}()
+
+	const maxPassLen = 4096
+	out := make([]byte, 0, maxPassLen)
+	var one [1]byte
+	pollFds := []unix.PollFd{
+		{Fd: int32(fd), Events: unix.POLLIN},
+		{Fd: int32(wakeR.Fd()), Events: unix.POLLIN},
+	}
+
+	for {
+		pollFds[0].Revents = 0
+		pollFds[1].Revents = 0
+		n, perr := unix.Poll(pollFds, -1)
+		if perr != nil {
+			if errors.Is(perr, syscall.EINTR) {
+				continue
+			}
+			clear(out)
+			return nil, fmt.Errorf("poll tty: %w", perr)
+		}
+		if n == 0 {
+			continue
+		}
+		if pollFds[1].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+			clear(out)
+			// Synchronize goroutine before reading caughtSig.
+			close(doneCh)
+			<-goroutineDone
+			doneCh = nil
+			return nil, ErrInterrupted{Signal: caughtSig}
+		}
+		if pollFds[0].Revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+			rn, rerr := unix.Read(fd, one[:])
+			if rerr != nil {
+				if errors.Is(rerr, syscall.EINTR) {
+					continue
+				}
+				clear(out)
+				return nil, fmt.Errorf("read tty: %w", rerr)
+			}
+			if rn == 0 || one[0] == '\n' {
+				break
+			}
+			if one[0] == '\r' {
+				continue
+			}
+			if len(out) >= maxPassLen {
+				clear(out)
+				return nil, fmt.Errorf("passphrase exceeds maximum length (%d bytes)", maxPassLen)
+			}
+			out = append(out, one[0])
+		}
+	}
+	return out, nil
+}
