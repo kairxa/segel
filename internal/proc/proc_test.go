@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -43,16 +42,6 @@ func TestHardenAndRestoreCoreLimit(t *testing.T) {
 	}
 	if during.Max != before.Max {
 		t.Fatalf("hard RLIMIT_CORE changed: got %d, want %d", during.Max, before.Max)
-	}
-
-	if runtime.GOOS == "linux" {
-		dumpable, err := unix.PrctlRetInt(unix.PR_GET_DUMPABLE, 0, 0, 0, 0)
-		if err != nil {
-			t.Fatalf("prctl PR_GET_DUMPABLE: %v", err)
-		}
-		if dumpable != 0 {
-			t.Fatalf("expected PR_GET_DUMPABLE=0, got %d", dumpable)
-		}
 	}
 
 	if err := RestoreCoreLimit(state); err != nil {

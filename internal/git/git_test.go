@@ -27,6 +27,18 @@ func mustGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func runGitAllowFail(dir string, args ...string) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Tester",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Tester",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"LC_ALL=C",
+	)
+	_ = cmd.Run()
+}
+
 func initTestRepo(t *testing.T, extraInitArgs ...string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -214,8 +226,7 @@ func TestResolveMergeStateModesAndMergeFile(t *testing.T) {
 	mustGit(t, repo, "commit", "-am", "main-diverge")
 
 	// 2. MERGE_HEAD mode.
-	cmd := exec.Command("git", "-C", repo, "merge", "branchB")
-	_ = cmd.Run() // expected conflict
+	runGitAllowFail(repo, "merge", "branchB") // expected conflict
 	st, err := ResolveMergeState(repo)
 	if err != nil {
 		t.Fatalf("ResolveMergeState(MERGE_HEAD): %v", err)
@@ -234,7 +245,7 @@ func TestResolveMergeStateModesAndMergeFile(t *testing.T) {
 	mustGit(t, repo, "merge", "--abort")
 
 	// 3. CHERRY_PICK_HEAD mode: BaseRev MUST be c2^1 == c1 (NOT c0)!
-	_ = exec.Command("git", "-C", repo, "cherry-pick", c2).Run()
+	runGitAllowFail(repo, "cherry-pick", c2)
 	stCP, err := ResolveMergeState(repo)
 	if err != nil {
 		t.Fatalf("ResolveMergeState(CHERRY_PICK_HEAD): %v", err)
@@ -246,7 +257,7 @@ func TestResolveMergeStateModesAndMergeFile(t *testing.T) {
 
 	// 4. REBASE_HEAD mode: rebase branchB onto main -> conflict on c1 (base c0), or rebase single commit c2 -> base c1!
 	mustGit(t, repo, "checkout", "branchB")
-	_ = exec.Command("git", "-C", repo, "rebase", "main").Run()
+	runGitAllowFail(repo, "rebase", "main")
 	stRB, err := ResolveMergeState(repo)
 	if err != nil {
 		t.Fatalf("ResolveMergeState(REBASE_HEAD): %v", err)
@@ -257,7 +268,7 @@ func TestResolveMergeStateModesAndMergeFile(t *testing.T) {
 	mustGit(t, repo, "rebase", "--abort")
 
 	// 4b. REVERT_HEAD mode: revert c1 on branchB -> BaseRev == c1, TheirsRev == c1^1 == c0!
-	_ = exec.Command("git", "-C", repo, "revert", c1).Run()
+	runGitAllowFail(repo, "revert", c1)
 	stRev, err := ResolveMergeState(repo)
 	if err != nil {
 		t.Fatalf("ResolveMergeState(REVERT_HEAD): %v", err)

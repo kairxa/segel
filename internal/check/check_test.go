@@ -464,7 +464,15 @@ func TestCheckRangeAdversarialAndMultiCommitRemoveRekey(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(fx.dir, "conflict.txt"), []byte("main\n"), 0644)
 		mustGit(t, fx.dir, "add", "conflict.txt")
 		mustGit(t, fx.dir, "commit", "-m", "main")
-		_ = exec.Command("git", "-C", fx.dir, "merge", "b").Run()
+		mergeCmd := exec.Command("git", "-C", fx.dir, "merge", "b")
+		mergeCmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+			"LC_ALL=C",
+		)
+		_ = mergeCmd.Run()
 
 		resConf, err := Run(Options{RepoRoot: fx.dir, Mode: ModeStaged})
 		if err != nil {
