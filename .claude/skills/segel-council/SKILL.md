@@ -37,6 +37,7 @@ Run two fresh, independent, read-only reviewers from **two distinct frontier mod
 
 ## Guardrails
 
+- **Written sign-off is mandatory:** Never file a locked plan/issue, start building from a grilled plan, or claim Council approval until **both** reviewers have returned explicit written sign-off (`>= 8.5 / 10` + `ready to build` for design/plan grills; `land now` with zero blockers for code reviews) on the current revision. Record both models' scores and verdicts (with thread links where available) in the plan/issue or handoff summary — never extrapolate sign-off from one reviewer or a `revise plan first` round.
 - **Stop patching if R2 finds a new design blocker:** Rethink the architecture cleanly instead of stacking band-aids.
 - **Synthesize, don't blindly copy:** When the two reviewers disagree on a trade-off, verify directly and keep the simpler, safer option (citing why).
 - **Never skip verification:** Council sign-off is a pre-flight check, never a replacement for tests, security audits, or real Git/CI smoke tests.
