@@ -9,10 +9,12 @@ Run two fresh, independent, read-only reviewers from **two distinct frontier mod
 
 ## Setup & Invocation
 
-- **Two distinct frontier models in parallel** (`delegate_task`, `isolation: "shared"`, `role: "review"`, `mode: "async"`):
-  - **Reviewer A:** `claudeAgent` (`claude-opus-5-5`, `options: { effort: "high" }`)
-  - **Reviewer B:** `antigravity` (`gemini-4-neon`, `options: { thought_level: "high" }`)
-  - *(If model IDs advance, keep the two strongest distinct frontier families available in `orchestrator_capabilities`.)*
+- **Two fresh independent reviewers in parallel** (`delegate_task`, `isolation: "shared"`, `role: "review"`, `mode: "async"`):
+  - **Preferred (two distinct frontier model families):**
+    - **Reviewer A:** `claudeAgent` (`claude-opus-5-5`, `options: { effort: "high" }`)
+    - **Reviewer B:** `antigravity` (`gemini-4-neon`, `options: { thought_level: "high" }`)
+    - *(If model IDs advance, pick the two strongest distinct frontier families available in `orchestrator_capabilities`.)*
+  - **Single-provider fallback (for contributors with one active model/subscription):** run two fresh, independent read-only contexts on your strongest available model with distinct review lenses (e.g. Reviewer A: architecture, contracts & edge cases; Reviewer B: adversarial, security & silent regressions). Both independent reviewers still return written sign-off.
 - **Strictly read-only:** Every reviewer prompt must forbid editing repository files and running heavy builds.
 - **No polling:** Launch both in one turn and wait reactively for completion notifications.
 - **Evidence tagging:** Require reviewers to tag claims `[read]` (verified in live files), `[inferred]`, or `unchecked`, and to return a numeric score (`/10`) plus an explicit verdict.
