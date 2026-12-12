@@ -2,16 +2,35 @@
 
 **Segel** is a single-binary, pure-Go (`CGO_ENABLED=0`) CLI for small, lean Unix/Linux teams (<10 developers) to store encrypted secret files safely in Git using **mandatory post-quantum hybrid encryption** (`ML-KEM-768 + X25519` via `filippo.io/age v1.4.0`), fail-closed Git/CI leak checks, and framework-agnostic runtime consumption.
 
-> Full architecture & threat model: [DESIGN.md](DESIGN.md) | Implementation plan: [PLAN.md](PLAN.md)
+> Full architecture & threat model: [DESIGN.md](https://github.com/kairxa/segel/blob/v0.3.0/DESIGN.md) | Implementation plan: [PLAN.md](https://github.com/kairxa/segel/blob/v0.3.0/PLAN.md)
+
+**[Try the public demo](https://github.com/kairxa/segel/tree/v0.3.0/examples)** with `./examples/demo.sh` from a source checkout. It checks a real encrypted sample, creates fresh keys for fictional data, and proves a test can receive a greeting without the API token.
+
+## What does Segel protect?
+
+Imagine your tests need a database URL and your app also has a payment token. Both live in one encrypted file. Someone who downloads the repository sees ciphertext. Once you run the tests with both values, the test code can read and log both. **Threat modelling** means following a secret through steps like these, deciding who should see it at each step, then testing that decision.
+
+| What could happen? | What to do |
+|---|---|
+| Someone copies the Git repo | Keep private keys outside Git. File paths, recipient names and public keys are visible. |
+| A plaintext file gets pushed | Run `segel check --staged` before committing and check the full change range in CI. If a secret reached the remote, replace it at the service that issued it. |
+| A test only needs one value | Use test credentials. Limit what `run` adds with [`--inject`](#give-a-command-only-the-sealed-values-it-needs). |
+| Someone leaves the team | Remove their recipient, finish pending rekeys and replace credentials they could read. They can still decrypt old commits with their old key. |
+| The only laptop with a key is lost | Add a separate recovery key and [test it](#test-recovery-before-you-need-it) while you still have access. |
+
+## What’s new in v0.3.0
+
+- [Separate production access](#separate-identities-for-dev-vs-prod-recommended) at initialization with `--prod-public-key`.
+- [Run `segel doctor`](#check-your-setup) to check local permissions, the Git hook, shared recipients and recovery configuration.
+- [Test your backup](#test-recovery-before-you-need-it) against a specific commit with `segel check --recovery`.
+- `segel run --inject KEY` selects sealed variables. Omitting the flag still loads all of them.
+- **Compatibility change** — `run` now rejects sealed entries named `SEGEL_KEY` or `SEGEL_IDENTITY_FILE` even when explicitly allowed in `.segel.toml`. Rename any such application variables before upgrading. These names are reserved for supplying Segel's own identity.
 
 ## Features
 
 - **Post-quantum only in v1:** Every sealed `.segel` file uses hybrid `ML-KEM-768 + X25519` (`age1pq1...` / `AGE-SECRET-KEY-PQ-1...`). No classical X25519 or SSH key downgrade paths exist.
-- **Standard `age` escape hatch:** Sealed files are standard `age` STREAM ciphertexts containing a single-line authenticated `SEGEL-V1 <json>\n` header followed by the raw file payload:
-  ```sh
-  set -o pipefail && age -d -i ~/.config/segel/identity.key .env.prod.segel | tail -n +2 > .env.prod
-  ```
-- **Context & capability binding:** Every file cryptographically binds `repo_id`, `env`, `path`, `kind`, `rcpt` fingerprints, and a per-environment `env_token` (committed as `token_id = sha256("segel-env-token:" || raw_32B_token)` in `.segel.toml`), blocking cross-repo/cross-env replay, non-keyholder forgery, and post-offboarding rollback.
+- **Standard `age` recovery:** Each encrypted file contains a single `SEGEL-V1 <json>\n` header followed by the original bytes. Prefer `segel decrypt` for routine use. Raw `age` recovery also exposes the private header and skips Segel's checks against your repository configuration.
+- **Context checks:** Segel compares the encrypted header with the expected repository, environment, path, file type, recipients and environment token. Review changes to `.segel.toml` alongside encrypted files. These checks depend on having a trusted configuration and cannot tell whether an entire checkout is current.
 - **Framework-agnostic consumption:**
   - `segel run -e dev -- <cmd> [args...]` — decrypts `.env` files to memory, strips `SEGEL_KEY`/`SEGEL_IDENTITY_FILE`, enforces an anti-RCE env-var denylist, restores `RLIMIT_CORE`, and replaces itself via `execve`.
   - `segel export -e prod --format dotenv|shell|json [-o <path>]` — round-trip-safe quoting (prevents Docker Compose `$` interpolation bugs) and refuses writing to tracked/unignored Git paths.
@@ -36,7 +55,7 @@ Download from [GitHub Releases](https://github.com/kairxa/segel/releases) and ve
 
 ```sh
 # Example (Linux amd64):
-VERSION="v0.2.1"
+VERSION="v0.3.0"
 curl -fsSLO "https://github.com/kairxa/segel/releases/download/${VERSION}/segel_${VERSION}_linux_amd64.tar.gz"
 curl -fsSLO "https://github.com/kairxa/segel/releases/download/${VERSION}/SHA256SUMS"
 grep "segel_${VERSION}_linux_amd64.tar.gz" SHA256SUMS | sha256sum -c -
@@ -49,7 +68,7 @@ install -m 0755 segel ~/.local/bin/segel
 Copy the static binary straight into any multi-stage Dockerfile (pin a release tag or `@sha256:` digest):
 
 ```dockerfile
-COPY --from=ghcr.io/kairxa/segel:v0.2.1 /segel /usr/local/bin/segel
+COPY --from=ghcr.io/kairxa/segel:v0.3.0 /segel /usr/local/bin/segel
 ENTRYPOINT ["segel", "run", "-e", "prod", "--"]
 CMD ["./my-server"]
 ```
@@ -57,7 +76,7 @@ CMD ["./my-server"]
 ### Go install (Go 1.26+)
 
 ```sh
-go install github.com/kairxa/segel/cmd/segel@v0.2.1
+go install github.com/kairxa/segel/cmd/segel@v0.3.0
 ```
 
 ### Shell completion
@@ -73,38 +92,76 @@ segel completion fish | source
 
 ## Quickstart
 
-```sh
-# 1. Or build static binary from source (Go 1.26+)
-CGO_ENABLED=0 go build -o segel ./cmd/segel
+If you installed Segel above, skip the build step. To build from a source checkout with Go 1.26+, run these commands at the Segel repository root.
 
-# 2. Generate your local hybrid PQ identity (~/.config/segel/identity.key + .pub)
+```sh
+mkdir -p dist
+CGO_ENABLED=0 go build -o dist/segel ./cmd/segel
+export PATH="$PWD/dist:$PATH"
+```
+
+Switch to the Git root of your application. Accept the hook prompt during initialization if you want Segel to check staged files before each commit. Start with dummy values in `.env.dev`. Choose your environments before running `init`. For a project with production secrets, use the [split setup](#separate-identities-for-dev-vs-prod-recommended) in step 2.
+
+```sh
+# 1. Generate your local hybrid PQ identity (~/.config/segel/identity.key + .pub)
 segel keygen                # or: segel keygen --passphrase
 
-# 3. Initialize repository (.segel.toml, .gitattributes, .gitignore, pre-commit hook)
-segel init --envs dev,staging,prod
+# 2. For a development-only project, initialize at the Git root.
+# If you need production, use the split setup below INSTEAD of this step.
+segel init --envs dev
 
-# 4. Seal secret files
+# 3. Seal the development file
 segel seal .env.dev -e dev --rm
-segel seal .env.prod -e prod --rm
-segel seal config/service-account.json -e prod --kind file --rm
 
-# 5. Run any app or tool with secrets in memory (zero plaintext on disk)
+# 4. Run trusted development commands with the dev environment
 segel run -e dev -- npm run dev
 segel run -e dev -- go test ./...
 
-# 6. Update a single key, edit, diff, sync .env.example, or export
+# 5. Update a single key, edit, diff, sync .env.example, or export
 segel set API_KEY -e dev                  # hidden double-prompt on /dev/tty
 printf '%s' "$TOKEN" | segel set API_KEY -e dev --stdin
 segel unset OLD_KEY -e dev
-segel get API_KEY -e dev
+segel get API_KEY -e dev                  # prints the value to stdout
 segel env sync-example -e dev             # updates .env.example (key names only)
-segel env check-keys -e prod              # verify prod has all keys in .env.example
+segel env check-keys -e dev               # compare against .env.example
 segel edit .env.dev.segel
 segel diff .env.dev.segel
 segel export -e dev --format dotenv -o .env.local
 ```
 
+## Check your setup
+
+```sh
+segel doctor
+segel doctor --strict
+```
+
+The report uses the working copy of `.segel.toml`. It checks the selected identity file's permissions without reading the key, the effective Git pre-commit hook, and each environment's recipients. It flags keys shared between `prod` or `production` and other environments, including recovery and CI keys. If you use a different name for production, review `segel recipient list` yourself.
+
+- **WARN** suggests an action. A custom hook needs manual review. Outside Git the hook check is skipped.
+- **INFO** explains what remains to be verified. A registered recovery recipient still needs a [recovery drill](#test-recovery-before-you-need-it).
+- Warnings return exit code 0 by default and 1 with `--strict`. A failed configuration load returns nonzero in either mode. A clean report does not certify that an identity can decrypt a file.
+
+Use `segel check --staged` separately before committing. It checks the contents you actually staged.
+
+## Give a command only the sealed values it needs
+
+Pass one literal name per `--inject`. Names can appear in shell history and diagnostics. Never put values on the command line.
+
+```sh
+segel run -e dev --strict --inject DB_URL -- go test ./...
+segel run -e dev --strict --inject DB_URL --inject API_KEY -- ./my-server
+```
+
+Segel still decrypts and checks every loaded file. Use `--file` to narrow the files first. Empty values count as present. Invalid or repeated names and names absent from the loaded files stop the command.
+
+**Your shell's variables still pass through**, including unselected names. Segel strips its two identity variables. For selected names, an existing variable wins locally with a warning. Use `--strict` to stop on a collision (the CI default) or `--override` to use the sealed value instead.
+
+Anyone with a usable key can still decrypt the entire file. Use separate environments with different recipients when two people or services need different access.
+
 ## Team Onboarding & Offboarding
+
+These are separate examples. The production commands assume the split identity below. Check each public key with its owner, then review and commit the changed configuration and sealed files before the next operation.
 
 ```sh
 # Generate a CI key (writes 0600 temp file to avoid terminal scrollback)
@@ -112,7 +169,7 @@ segel keygen --ci
 
 # Onboard a teammate or CI runner
 segel recipient add bob age1pq1... --role human --env dev,staging
-segel recipient add ci-prod age1pq1... --role ci --env prod
+segel -i ~/.config/segel/prod.key recipient add ci-prod age1pq1... --role ci --env prod
 
 # Rotate a compromised or periodic key repo-wide (auto-rotates env_token)
 segel recipient rotate alice age1pq1...
@@ -122,38 +179,72 @@ segel recipient rotate alice age1pq1...
 segel recipient remove bob --all
 
 # Finish pending rekey on prod as a prod keyholder (auto-rotates env_token)
-segel rekey -e prod
+segel -i ~/.config/segel/prod.key rekey -e prod
 ```
 
 ## Separate Identities for Dev vs. Prod (Recommended)
 
-You can keep day-to-day `dev`/`staging` work zero-prompt while protecting `prod` behind a separate passphrase-locked key — so local coding agents, dev dependencies, or an accidental leak of your default `~/.config/segel/identity.key` can never decrypt `prod`:
+### New repository
+
+On a trusted production machine, generate a dedicated key with `segel keygen --passphrase -o ~/.config/segel/prod.key`. Transfer only `prod.pub` to the person setting up the repository. Verify the public key with its owner through a separate trusted channel.
+
+On the development machine with an existing development identity, run the following at the Git root. Replace the example public file path with yours.
 
 ```sh
-# 1. Keep the default key unencrypted for dev/staging, and generate a passphrase-protected prod key
-segel keygen
-segel keygen --passphrase -o ~/.config/segel/prod.key
-
-# 2. Scope each key to its environments (e.g., when onboarding a teammate)
-segel recipient add alice      "$(cat ~/.config/segel/identity.pub)" --role human --env dev,staging
-segel recipient add alice-prod "$(cat ~/.config/segel/prod.pub)"     --role human --env prod
-
-# Or, if `alice` was already added to `prod` by `segel init`:
-#   segel recipient add alice-prod "$(cat ~/.config/segel/prod.pub)" --role human --env prod
-#   git commit -am "chore: add alice-prod key to prod"   # (or pass --allow-dirty below)
-#   segel -i ~/.config/segel/prod.key recipient remove alice --env prod
-
-# 3. Daily usage: dev stays automatic; prod requires explicit `-i` + passphrase
-segel run -e dev -- npm run dev
-segel -i ~/.config/segel/prod.key edit .env.prod.segel
-
-# Optional shell alias for prod operations:
-alias segel-prod='segel -i ~/.config/segel/prod.key'
+segel init --name alice --envs dev,staging,prod --prod-public-key /path/to/prod.pub
+segel recipient list
+segel doctor
 ```
+
+Only `alice-prod` gets production access. `alice` gets development and staging. If you declare both `prod` and `production`, they share the supplied production public key. The flag requires at least one non-production environment. It never generates keys. Without the flag, `init` enrolls the same key everywhere and warns if that includes production and non-production.
+
+Review and commit the configuration and managed Git files. Use the production machine to seal production values. Add independent recovery recipients before relying on those keys.
+
+### Existing repository
+
+Start from a clean commit after initialization. Use `segel recipient list` to find your initial recipient name (shown here as `alice`). Add and verify the new production identity before removing the old one. Review and commit each change to the configuration and sealed files together.
+
+```sh
+segel keygen --passphrase -o ~/.config/segel/prod.key
+segel recipient add alice-prod "$(cat ~/.config/segel/prod.pub)" --role human --env prod
+git add .segel.toml
+# If prod already has files, stage the re-sealed files as well.
+git commit -m "Add a separate production identity"
+
+# If prod has committed sealed files, verify them with the new key.
+segel -i ~/.config/segel/prod.key check --all --decrypt -e prod
+segel -i ~/.config/segel/prod.key recipient remove alice --env prod
+segel recipient list
+# Review and commit the removal and any re-sealed files before continuing.
+```
+
+Use `segel -i ~/.config/segel/prod.key seal .env.prod -e prod --rm` for the first production file. If the old key could read production secrets, replace those credentials at their source too.
+
+## Test recovery before you need it
+
+1. On a trusted recovery machine, run `segel keygen --passphrase -o /secure/recovery.key`. Keep the private file offline. Store its passphrase separately. Use distinct backups for production and development.
+2. Give the production keyholder only the verified public file. From a clean checkout, have them run the following, then review and commit the new configuration and all re-sealed files.
+
+   ```sh
+   segel -i ~/.config/segel/prod.key recipient add recovery-prod "$(cat /path/to/recovery.pub)" --role recovery --env prod
+   ```
+
+3. On the recovery machine, restore the backup from storage and use a trusted checkout containing at least one committed production file. Check the expected commit and run the drill.
+
+   ```sh
+   git rev-parse HEAD
+   segel -i /secure/recovery.key check --recovery -e prod
+   ```
+
+4. Compare the reported commit with the expected one. Record the date, environment, commit, file count and result in your team's operations log. Repeat after recipient changes and on a regular cadence, such as quarterly. Keep the backup out of CI.
+
+The drill checks the committed configuration and every sealed file for that environment, including binary files. It ignores staged and local edits. It requires a registered `recovery` recipient and an explicit private file with restrictive permissions (use `0600`). A protected file needs a terminal. A successful run prints a receipt without values. A failed run exits nonzero. No result is stored in your repository.
+
+A regular `check --all --decrypt -e prod` can use any authorized key, including the everyday production key. Use `--recovery` to prove the specific backup works. See [OWASP's recovery guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
 
 ## Where to Run `segel run` (Local, CI, Docker & VPS)
 
-`segel run` replaces itself via `execve` with your command after decrypting secrets into memory, and strips `SEGEL_KEY`/`SEGEL_IDENTITY_FILE` from the child environment. You only ever provision **one** private key per machine/environment:
+`segel run` replaces itself via `execve` with your command after decrypting secrets into memory, and strips `SEGEL_KEY`/`SEGEL_IDENTITY_FILE` from the child environment. Give each workload a key scoped to its environment.
 
 | Where | Key delivery | Example |
 |---|---|---|
@@ -163,27 +254,24 @@ alias segel-prod='segel -i ~/.config/segel/prod.key'
 | **Docker / Kubernetes** | Mounted secret file (`SEGEL_IDENTITY_FILE=/run/secrets/segel.key`), works **without `.git`** | `ENTRYPOINT ["segel", "run", "-e", "prod", "--"]`<br>`CMD ["./my-server"]` |
 | **VPS / systemd** | Root/service-owned `0600` key file (`Environment=SEGEL_IDENTITY_FILE=/etc/segel/prod.key`) | `ExecStart=/usr/local/bin/segel run -e prod -- /srv/app/my-server` |
 
-With `--consume-identity` (only valid with `SEGEL_IDENTITY_FILE`), `segel` reads the key file, decrypts your secrets into memory, **wipes and unlinks the key file** before `execve`, and then launches your command — so a compromised dependency cannot read the decryption key afterward.
+Use `--consume-identity` only with a disposable `SEGEL_IDENTITY_FILE`. Segel attempts to overwrite and unlink it before launching the program and stops if cleanup fails. After validating the identity source, Segel also attempts cleanup on errors such as a missing requested key. Earlier failures, including invalid flags, leave the file in place. Arrange runner cleanup regardless of the outcome. Other copies and the values given to the command remain sensitive.
 
 ## Using Segel with Coding Agents
 
-Because `.segel` files are encrypted and `.segel.toml` is plain metadata, coding agents can safely inspect repo config and run tests without ever seeing raw secret values:
-
-- **Run commands & tests:** `segel run -e dev -- go test ./...` (secrets stay in child process memory, never printed).
-- **Check what changed & key parity:** `segel diff .env.dev.segel` and `segel env check-keys -e dev` print **key names only** (avoid `segel diff --values`, `segel get`, `segel decrypt`, or `segel export` to stdout in agent logs).
-- **Check repo health:** `segel status` and `segel check --staged` / `segel check --all` are completely secret-free.
-- **Add to a project's `AGENTS.md`:** tell agents *"Run dev/test commands via `segel run -e dev -- <cmd>`; use `segel diff` (never `--values` or `segel decrypt`) to inspect secret changes."*
+- For untrusted code or agents, use a workspace without real credentials or access to private keys. Prefer synthetic data and keyless checks such as `segel check --staged` or `segel check --all`.
+- A trusted test command or its dependencies can print, store or forward every value they receive. An agent with access to a usable identity can invoke Segel itself. Keep production keys outside that workspace.
+- For trusted reviews, `segel diff` and `segel env check-keys` can show names without values. Avoid `diff --values`, `diff --text`, `get`, `decrypt` and `export` in shared logs.
 
 ## GitLab CI/CD Example
 
 1. Create a Protected + Masked + Hidden CI variable `SEGEL_KEY` (Type: Variable) or a Protected File variable `SEGEL_IDENTITY_FILE` scoped to your environment (`prod`).
-2. Add a keyless MR guard + key-bearing deploy job:
+2. Protect the default branch. Keep merge request jobs keyless and reserve the production identity for a trusted deployment job. Review changes to CI, deployment scripts, recipients and encrypted files together. [GitLab's variable security guidance](https://docs.gitlab.com/ci/variables/#cicd-variable-security) explains the limits of masking.
 
 ```yaml
 variables:
-  SEGEL_VERSION: "v0.2.1"
-  # Copy exact hash from https://github.com/kairxa/segel/releases/download/v0.2.1/SHA256SUMS
-  SEGEL_SHA256: "<sha256-of-segel_v0.2.1_linux_amd64>"
+  SEGEL_VERSION: "v0.3.0"
+  # Copy exact hash from https://github.com/kairxa/segel/releases/download/v0.3.0/SHA256SUMS
+  SEGEL_SHA256: "<sha256-of-segel_v0.3.0_linux_amd64>"
 
 .install-segel: &install-segel
   - curl -fsSL -o /usr/local/bin/segel "https://github.com/kairxa/segel/releases/download/${SEGEL_VERSION}/segel_${SEGEL_VERSION}_linux_amd64"
@@ -210,13 +298,15 @@ secret-guard:main:
 
 deploy-prod:
   stage: deploy
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
   environment:
     name: prod
   script:
     - *install-segel
     - segel check --all --decrypt -e prod
     - segel env check-keys -e prod
-    # Hardened single-command mode (with File-type SEGEL_IDENTITY_FILE):
+    # With a disposable File variable, replace the final line with
     # - segel run -e prod --consume-identity -- ./scripts/deploy.sh
     - segel run -e prod -- ./scripts/deploy.sh
 ```

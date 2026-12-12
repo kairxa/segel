@@ -1,0 +1,12 @@
+.env
+.env.*
+*.env
+.segel-tmp-*
+.segel.toml.tmp-*
+!*.segel
+!.env.example
+!.env.sample
+!.env.template
+
+# Keep any local demo identities out of Git.
+*.key

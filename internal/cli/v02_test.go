@@ -604,13 +604,17 @@ func TestV02CompletionStaticAndSyntax(t *testing.T) {
 	requiredTokens := []string{
 		"keygen", "pubkey", "key", "init", "seal", "set", "unset", "get",
 		"edit", "decrypt", "export", "run", "diff", "merge", "recipient",
-		"env", "rekey", "status", "check", "completion", "version", "help",
+		"env", "rekey", "status", "doctor", "prod-public-key", "recovery", "check", "completion", "version", "help",
 		"check-keys", "sync-example", "rename", "rotate", "remove", "list",
 	}
 
 	for _, shell := range []string{"bash", "zsh", "fish"} {
 		res := mustSegel(t, dir, nil, "completion", shell)
 		out := res.stdout
+		injectFlag := map[string]string{"bash": "--inject", "zsh": "*--inject", "fish": "-l inject -x"}[shell]
+		if !strings.Contains(out, injectFlag) {
+			t.Fatalf("completion %s missing %q", shell, injectFlag)
+		}
 		for _, tok := range requiredTokens {
 			if !strings.Contains(out, tok) {
 				t.Fatalf("completion %s missing token %q", shell, tok)

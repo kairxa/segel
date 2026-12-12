@@ -2,7 +2,7 @@
 
 > **Status:** Approved Design Spec (Segel Council Mode 1 Round 1 + Round 2 verified; ready for pre-implementation Go spike & Mode 2 Implementation Plan)
 > **License:** MIT (clean-room Go implementation; zero code borrowed from GPL projects; ship third-party licenses including `filippo.io/age` BSD-3-Clause)
-> **Language:** Go 1.25+ (pure Go, `CGO_ENABLED=0`, single static binary, zero runtime dependencies)
+> **Language:** Go 1.26+ (pure Go, `CGO_ENABLED=0`, single static binary, zero runtime dependencies)
 > **Target Audience:** Small, lean Unix/Linux engineering teams (<10 developers) using Git + GitLab CI/CD.
 
 ---
@@ -22,7 +22,7 @@ Lean teams often get stuck between:
 3. **Flexible environment scoping:** Teams choose either **single-key per repo** (one `default` environment) or **per-environment isolation** (`dev`, `staging`, `prod` with distinct recipient sets and CI keys).
 4. **Tool- and framework-agnostic:** Ciphertext-at-rest in Git, consumed via `segel run` (memory-only `execve` process injection), `segel export` (for IDEs/Docker Compose via gitignored files), `segel decrypt` (raw files), `segel edit` (hardened `$EDITOR` workflow), and `segel merge` (explicit 3-way conflict resolution).
 5. **Fail-closed Git & CI safety:** No `git-crypt` clean/smudge filters. Plaintext secrets, stale rekeys, symlinks, and config tampering are blocked by `segel check` in pre-commit hooks (reading the Git index) and GitLab CI pipelines (scanning full MR commit ranges).
-6. **Zero custom cryptography & real emergency recovery:** Standard `filippo.io/age` binary format wraps a single-line JSON header + raw payload bytes. Standard `age` CLI (v1.3+ with PQ support) recovers exact bytes safely with `set -o pipefail; age -d -i identity.key file.segel | tail -n +2 > out`.
+6. **Emergency recovery:** The standard `filippo.io/age` binary format wraps a single header line and the raw payload. For emergency recovery with a compatible `age` CLI, use a private directory outside the checkout, treat the header as secret and discard all output if decryption fails. Only remove the first line after successful decryption. Raw recovery skips Segel's context checks.
 
 ### Explicit Non-Goals (v1)
 - No remote server, daemon, or centralized secret store.
@@ -99,10 +99,10 @@ Because `age` v1 STREAM authenticates chunks as they stream and verifies the fin
    - `header.kind` matches the file's `.segel.toml` declaration (and `segel run`/`export` require `kind == "env"`).
    - `SHA-256("segel-env-token:" || hex.Decode(header.env_token)) == toml.environments[env].token_id`:
      - **Blocks blind forgery by non-keyholders:** A dev without `prod` decryption access cannot forge a valid `.env.prod.segel` without also changing `token_id` in plaintext `.segel.toml` (visible in MR diff and flagged by `segel check --base`).
-     - **Blocks rollback attacks:** Rotating `env_token` on `recipient remove`, `recipient rotate`, or `rekey` recipient removals cryptographically invalidates all pre-rotation ciphertexts.
+     - **Previous tokens:** With a trusted current configuration, ordinary decryption rejects files sealed under a previous token. An old checkout with its matching configuration can still decrypt. Review the revision you deploy.
    - `header.rcpt` vs. `.segel.toml` recipient fingerprints (compared using full SHA-256 digests):
      - **On `run`/`decrypt`/`export`/`diff` locally:** emit a prominent warning to stderr (`"rekey needed: sealed recipients differ from .segel.toml"`).
-     - **In CI (`CI=true`), `--strict`, or `segel check --decrypt -e <env>`:** **fail closed** (non-zero exit).
+     - **In CI or with `segel check --decrypt -e <env>`:** Fail on recipient drift. The `run --strict` flag controls variable collisions.
      - **On every re-seal (`edit`, `rekey`, `mv`, `env rename`, `recipient add/remove/rotate`):** if old `header.rcpt` differs from the target `.segel.toml` recipient set, display the exact added/removed recipient names + at least 16 hex chars of their SHA-256 fingerprints and require interactive TTY confirmation (or explicit `--yes`).
 
 ---
@@ -216,6 +216,8 @@ allow_plaintext = [".env.example", ".env.sample", ".env.template"]
 - `segel keygen --ci` — generates a CI hybrid PQ keypair, writes the single-line `AGE-SECRET-KEY-PQ-1...` to a `0600` file inside a fresh `0700` temp directory (avoiding terminal scrollback / `tmux` logs; `--stdout` opt-in if explicitly piped), prints the `age1pq1...` public key and GitLab upload + `rm` instructions to stderr.
 - `segel pubkey` — reads `identity.pub` (or derives from unencrypted `identity.key`).
 - `segel init [--single | --envs dev,staging,prod]` — registers the caller's local public key (offering to run `keygen` if absent), generates `repo_id`, creates `.segel.toml` (with empty `files = []` and `token_id` omitted until the first `segel seal` bootstraps each env), updates `.gitattributes` and `.gitignore`, and offers to install the pre-commit hook.
+- `segel init --prod-public-key FILE` assigns only the supplied hybrid public key to `prod` and `production` under the alias `<name>-prod`. It requires at least one other environment and an existing development public key. It refuses duplicate keys before repository writes. Verify the public file independently. The default remains a shared key with a warning for mixed use.
+- `segel doctor [--strict]` reads the working configuration, checks active key file metadata in identity precedence order, and compares the effective executable hook with the managed script without running it. It warns for shared production recipients, missing recovery roles and fewer than two non-CI recipients. The report neither unlocks keys nor tests decryption. Warnings fail only in strict mode. Custom production names require manual review.
 - `segel status` — shows active identity, environments you can decrypt, hook installation status (helpful on fresh clones!), and any pending rekey warnings.
 
 ### 5.2 Team Onboarding, Offboarding & Key Rotation
@@ -225,11 +227,11 @@ allow_plaintext = [".env.example", ".env.sample", ".env.template"]
   - Validates `age1pq1...` and uniqueness, adds recipient, and atomically re-seals all target env files (aborting before any writes if the caller lacks decrypt access to a target env).
 - `segel recipient rotate <name> <new-age1pq1...>`
   - Replaces `<name>`'s repo-wide public key across **all** environments where `<name>` appears (solving solo-maintainer / self-key rotation without lockout!).
-  - **Always rotates `env_token` + fresh `age` file keys** across all affected environments (so a compromised old key cannot forge new files or roll back ciphertexts), using the same partial-access pending-rekey behavior as `recipient remove`.
+  - **Always rotates `env_token` + fresh `age` file keys** across all affected environments (after rekeying, the current configuration rejects previous tokens), using the same partial-access pending-rekey behavior as `recipient remove`.
 - `segel recipient remove <name> [--env <e1,e2> | --all] [--confirm-self-removal]`
   - **Zero-recipient guard:** Refuses to leave any environment with 0 recipients.
   - **Self-removal guard:** Refuses to remove the caller's own active identity without `--confirm-self-removal`.
-  - **Rotates `env_token` + fresh `age` file keys** across all affected environments (blocks both future decryption AND ciphertext rollback!).
+  - Each completed rekey rotates the environment token and generates fresh file keys.
   - **Partial-access handling (`--all` without `prod` key):** Updates `.segel.toml` to remove `<name>` from `prod` as well, re-seals all accessible envs, and clearly reports `prod` as **pending rekey** (CI `segel check` fails closed on stanza count mismatch until a `prod` keyholder runs `segel rekey -e prod`). If an inaccessible environment contains a tampered/non-PQ blob, `Open` fails closed (exit 3) rather than silently skipping it — restore the file from a known-good commit via `git checkout <rev> -- <path>` before retrying.
   - **Upstream Rotation Checklist (History-Aware):** Scans both current and historical Git commits of affected `.env` files (verifying each historical commit against `<rev>:.segel.toml`) to print the full set of variable names (keys only, never values) and non-env filenames `<name>` could ever have read, reminding the team to rotate those upstream credentials. Any file that fails envelope/context verification (anything other than `age.ErrIncorrectIdentity`) is explicitly surfaced as unverifiable ("rotate all keys in this file") rather than silently omitted.
 - `segel recipient list` — prints recipients × environments matrix with explicit `role` (`human` / `ci` / `recovery`).
@@ -287,10 +289,11 @@ allow_plaintext = [".env.example", ".env.sample", ".env.template"]
   - **Zero interpolation, zero command substitution:** `$FOO`, `${FOO}`, and `$(...)` are treated as literal characters so passwords/bcrypt hashes never silently corrupt and no shell execution can occur.
   - **Rejects duplicate keys** within a single file and across files of the same environment.
   - **Dangerous env-var denylist (best-effort anti-RCE & TLS-trust defense-in-depth):** Enforced on `run`, `export`, and `set` (while read-only `get`, `env check-keys`, `env sync-example`, and `unset` remain usable for inspection/remediation on existing files). Policy: block env vars that execute code or weaken TLS/crypto trust without a reviewable plaintext artifact in the repo — covering shell/interactive/askpass hooks (`BASH_ENV`, `BASHOPTS`, `ENV`, `FPATH`, `HOME`, `IFS`, `PATH`, `PROMPT_COMMAND`, `PS0`/`PS1`/`PS4`, `SHELLOPTS`, `XDG_CONFIG_HOME`, `ZDOTDIR`, `EDITOR`, `VISUAL`, `PAGER`, `MANPAGER`, `LESSOPEN`, `LESSCLOSE`, `BROWSER`, `SUDO_ASKPASS`, `SUDO_EDITOR`, `SYSTEMD_EDITOR`, `SYSTEMD_PAGER`), dynamic linker/glibc/OpenSSL/TLS-trust/resolver overrides (`LD_*`, `DYLD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`, `HOSTALIASES`, `OPENSSL_CONF`, `OPENSSL_ENGINES`, `OPENSSL_MODULES`, `SSLKEYLOGFILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `CURL_HOME`, `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`, `PIP_CERT`, `PIP_TRUSTED_HOST`, `PIP_CONFIG_FILE`, `DENO_CERT`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `PYTHONHTTPSVERIFY`), language runtime & build-tool hooks (`NODE_OPTIONS`, `NODE_PATH`, `npm_config_*` case-insensitive, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONINSPECT`, `PYTHONUSERBASE`, `PYTHONWARNINGS`, `PYTHONBREAKPOINT`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `PERL5DB`, `PHPRC`, `PHP_INI_SCAN_DIR`, `RUBYOPT`, `RUBYLIB`, `LUA_INIT`/`LUA_INIT_*`, `LUA_PATH`/`LUA_PATH_*`, `LUA_CPATH`/`LUA_CPATH_*`, `TCLLIBPATH`, `R_PROFILE_USER`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `CLASSPATH`, `MAVEN_OPTS`, `GRADLE_OPTS`, `SBT_OPTS`, `MAKEFILES`, `MAKEFLAGS`, `GNUMAKEFLAGS`, `CC`, `CXX`, `PKG_CONFIG`, `CGO_CFLAGS`, `CGO_CPPFLAGS`, `CGO_CXXFLAGS`, `CGO_LDFLAGS`, `GOFLAGS`, `GOENV`, `GOTOOLCHAIN`, `GOSUMDB`, `GONOSUMDB`, `GONOSUMCHECK`, `GOINSECURE`, `GOROOT`, `RUSTC`, `RUSTDOC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTC`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_BUILD_RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`, `CARGO_TARGET_*_LINKER`, `CARGO_TARGET_*_RUNNER`, `DOTNET_STARTUP_HOOKS`, `CORECLR_*`), Git/SSH hooks (`GIT_CONFIG`, `GIT_CONFIG_*`, `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_EXEC_PATH`, `GIT_EXTERNAL_DIFF`, `GIT_TEMPLATE_DIR`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`), and `SEGEL_*` — unless explicitly allowlisted under `[run] allow_dangerous_env` in reviewable plaintext `.segel.toml`. *(Deliberately not blocked by default: `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` — they do not execute code, HTTPS proxies see only `CONNECT host:port` while TLS-trust vars are blocked, and authenticated proxy URLs are legitimately stored in CI/corporate `.env` files; likewise `PIP_INDEX_URL`/`UV_INDEX_URL`, `CARGO_TARGET_DIR`, `KUBECONFIG`, and `AWS_CONFIG_FILE` stay allowed.)*
-- `segel run [-e <env>] [--file <path.segel>...] [--override] [--strict] [--consume-identity] -- <cmd> [args...]`
+- `segel run [-e <env>] [--file <path.segel>...] [--inject KEY]... [--override] [--strict] [--consume-identity] -- <cmd> [args...]`
   - Decrypts to EOF and validates all `kind == "env"` files for `<env>` in memory.
-  - Clones `os.Environ()`, **strips `SEGEL_KEY` and `SEGEL_IDENTITY_FILE`**.
-  - Precedence: existing process env (`os.LookupEnv`, including empty `""`) wins unless `--override` is passed. Prints shadowed key names (never values) to stderr; under `--strict` (**default when `CI=true`**, disabled if `--override` is explicitly passed), fails closed on shadowed keys so stale GitLab CI dashboard variables cannot silently override sealed secrets.
+  - Checks all loaded entries before selection, including duplicate keys and the dangerous-variable policy. For `run`, sealed entries named `SEGEL_KEY` or `SEGEL_IDENTITY_FILE` are always rejected, including allowlisted entries. Both names are stripped from the inherited environment.
+  - Without `--inject`, all sealed keys participate in the merge. Each repeated `--inject KEY` selects one exact, case-sensitive name. Invalid, reserved or duplicate names fail before identity loading (exit 2). Missing names fail before shadow checks (exit 1), even if inherited. Empty values are present. Only selected keys participate in shadow checks and overrides. Unselected inherited variables remain in the child environment.
+  - Precedence: existing process env (`os.LookupEnv`, including empty `""`) wins unless `--override` is passed. Prints shadowed key names (never values) to stderr; under `--strict` (**default when `CI=true` or `CI=1`**, disabled if `--override` is explicitly passed), fails closed on shadowed keys so stale GitLab CI dashboard variables cannot silently override sealed secrets.
   - `--consume-identity`: fails closed if the identity was not loaded from `SEGEL_IDENTITY_FILE` (never unlinks `~/.config/segel/identity.key` or `--identity` files); best-effort zero-overwrites and unlinks the `SEGEL_IDENTITY_FILE` path **before** `execve`.
   - Restores original `RLIMIT_CORE` after wiping key buffers and executes `<cmd>` via **`syscall.Exec` (`execve`)** — replaces the `segel` process completely (zero lingering parent memory, native TTY/signal/exit-code behavior).
 - `segel export [-e <env>] [--format dotenv|shell|json] [-o <path>] [--force]`
@@ -319,6 +322,8 @@ allow_plaintext = [".env.example", ".env.sample", ".env.template"]
   - Emits 100% static shell completion scripts with zero dynamic `__complete` hooks or `compgen -W "$(...)"` command substitutions (eliminating TAB-completion command injection in untrusted repositories).
 
 ### 5.5 Fail-Closed Git Hook & CI Verification (`segel check`)
+
+**Recovery drills.** `segel -i FILE check --recovery -e ENV` pins the commit resolved from HEAD for the tree, attributes, configuration, sealed blobs and success receipt. It requires an explicit regular identity file, strict permissions even in CI, and the recovery role for the matching recipient in that environment. It rejects empty environments, staged/range checks and base comparisons. All snapshot checks and full decryption checks must pass, including exact recipient matching for every file. The receipt identifies the environment, commit and number of files. It proves access to those files at that revision. Backup custody, freshness of the checkout and recording the drill remain operational responsibilities.
 - `segel hook install` — installs pre-commit hook (respecting `core.hooksPath`, never silently clobbering existing hooks) running `segel check --staged`.
 - `segel check [--staged | --all | --range <base>..HEAD] [--base <sha>] [--decrypt -e <env>]`
   - **Index/Git-object accuracy (zero TOCTOU):**
@@ -344,18 +349,18 @@ allow_plaintext = [".env.example", ".env.sample", ".env.template"]
 
 ### Choosing CI Key Delivery Mode
 1. **Standard Default — `SEGEL_KEY` (Type: Variable, Protected: Yes, Masked: Yes, Hidden: Yes, Environment scope: `prod`):**
-   - Best for most pipelines: single-line `AGE-SECRET-KEY-PQ-1...` is masked in GitLab job logs, never written to runner disk, and works across multiple `segel` commands in one job.
+   - Convenient for multiple commands. Restrict the entire job to trusted code. Masking can reduce accidental exposure in logs, and the job environment still contains the key.
 2. **Hardened Single-Command Mode — `SEGEL_IDENTITY_FILE` (Type: File, Protected: Yes, Environment scope: `prod`) + `segel run --consume-identity`:**
-   - Best for high-sensitivity `prod` deploy jobs that run one wrapped deploy command: the key never enters any process's `/proc/<pid>/environ`, and `--consume-identity` wipes & unlinks the File variable before `execve` so even a same-UID compromised dependency cannot recover the CI key afterward.
+   - Use a disposable key file for a trusted deploy. After validating the identity source, Segel attempts cleanup on pre-execution errors and requires successful cleanup before launching the command. Earlier errors can leave the file in place. Arrange independent cleanup of the runner workspace and any other copies.
 
 ### `.gitlab-ci.yml` Template
 ```yaml
 variables:
-  SEGEL_VERSION: "v0.1.0"
+  SEGEL_VERSION: "v0.3.0"
   SEGEL_SHA256: "<pinned-sha256-of-linux-amd64-binary>"
 
 .install-segel: &install-segel
-  - curl -fsSL -o /usr/local/bin/segel "https://.../segel_${SEGEL_VERSION}_linux_amd64"
+  - curl -fsSL -o /usr/local/bin/segel "https://github.com/kairxa/segel/releases/download/${SEGEL_VERSION}/segel_${SEGEL_VERSION}_linux_amd64"
   - echo "${SEGEL_SHA256}  /usr/local/bin/segel" | sha256sum -c -
   - chmod 0755 /usr/local/bin/segel
 
@@ -379,7 +384,7 @@ deploy-prod:
   environment:
     name: prod
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
   script:
     - *install-segel
     - segel check --decrypt -e prod
@@ -396,15 +401,19 @@ deploy-prod:
 
 ## 7. Threat Model & Honest Security Boundaries
 
+Trace a secret from its author to the process that uses it. A Git reader sees encrypted files and public metadata. A recipient can read every value sealed to their key. A command gets the selected values plus its inherited environment, and can log or forward them. Deploy only reviewed revisions on trusted machines. The environment token cannot prove who authored a change or whether a checkout is the latest one.
+
+For example, a test suite that needs only `DB_URL` can use `segel run -e dev --strict --inject DB_URL -- go test ./...`. Verify this with synthetic values, including an unrelated key that should stay out of the child environment. For stronger separation, use different keys and execution environments. See [OWASP's threat modelling overview](https://owasp.org/www-community/Threat_Modeling) and [secrets management guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
+
 | # | Threat / Failure Mode | Mitigation in Segel | Residual Risk / Boundary |
 |---|---|---|---|
 | T1 | **Harvest-now, decrypt-later (quantum computer)** on leaked Git repo/backups | Hybrid `ML-KEM-768 + X25519` (`age1pq1...`) hardcoded in v1; both `segel check` and every local `crypto.Open`/`OpenToFile` decrypt path reject all non-`mlkem768x25519` stanzas, classical keys, and outer/inner stanza-count mismatches. | Relies on ML-KEM-768 or X25519 holding and `age`'s 128-bit file key resistance under NIST `MAXDEPTH` (~Category 1 overall). |
 | T2 | **Accidental plaintext commit** (`.env`, private key, unsealed export, commit-then-delete) | Ciphertext-at-rest; `.gitignore` blocks `.env.*` (`!*.segel`); `export -o`/`decrypt -o` refuse untracked-unignored repo paths; `segel check --staged` reads Git index; CI `segel check --range` scans every commit blob in MR history. | Bypassing local hook (`--no-verify`) still pushes plaintext objects to remote MR branch until CI rejects it; any pushed plaintext must be rotated upstream. |
-| T3 | **Offboarded developer retains access** | `segel recipient remove` rotates both `age` file keys AND `env_token` (blocking future decryption and rollback) and prints a Git-history-aware upstream rotation checklist. | Removed dev can still decrypt **historical Git commits** they previously had access to; rotating upstream credentials (DB/API keys) is mandatory. |
+| T3 | **Offboarded developer retains access** | `segel recipient remove` rotates file keys and the environment token for environments it can rekey and prints a Git-history-aware upstream rotation checklist. | Removed dev can still decrypt **historical Git commits** they previously had access to; rotating upstream credentials (DB/API keys) is mandatory. |
 | T4 | **Cross-repo / cross-env / file-swap replay** | Inner authenticated `SEGEL-V1` header binds `repo_id`, `env`, `path`, and `kind`; decrypt-to-EOF fails closed on any mismatch. | Requires `segel` (not raw `age -d`) to verify context binding. |
-| T5 | **Silent recipient swap / sneaky `.segel.toml` edit** | Inner authenticated `rcpt` fingerprints verified on every re-seal (interactive diff confirmation) and failed closed in CI (`--decrypt`/`--strict`); `segel check --base` flags config diffs. | Relies on keyholders reviewing the re-seal diff prompt rather than passing `--yes` blindly. |
+| T5 | **Silent recipient swap / sneaky `.segel.toml` edit** | Inner authenticated `rcpt` fingerprints verified on every re-seal (interactive diff confirmation) and checked in CI with `segel check --all --decrypt -e <env>`; `segel check --base` flags config diffs. | Relies on keyholders reviewing the re-seal diff prompt rather than passing `--yes` blindly. |
 | T6 | **Non-keyholder forges `.env.prod.segel` or injects RCE env vars** | `env_token` / `token_id` commitment prevents anyone without `prod` read access from forging a valid `.env.prod.segel` without visibly mutating `token_id` in `.segel.toml` (and `segel check --range` rejects transient commit-then-revert `token_id`s); every decrypt path enforces PQ-only stanzas and outer/inner `rcpt` stanza-count parity (blocking added stealth stanzas); `segel run`/`export`/`set` block RCE and TLS-trust env vars (`LD_PRELOAD`, `NODE_OPTIONS`, `OPENSSL_MODULES`, `MAKEFLAGS`, `CURL_CA_BUNDLE`, etc.) unless allowlisted in `.segel.toml`; reviewers run `segel diff origin/main` before approving MRs. | A rogue *existing* `prod` keyholder with branch write access can still modify `prod` secrets or substitute a recipient stanza (`N−1` legitimate + 1 attacker while keeping `len(rcpt) == N`, detected when the displaced recipient gets `NoIdentityMatchError`; addressed via MR reviews, GitLab branch protection, and optional Git commit signing; sender signatures deferred to v2). Additionally, a *recently removed* keyholder still knows the pre-rotation `env_token` and could craft a skewed file that triggers a loud warning during `--recover-token-mismatch` (mitigated by author/commit verification during TTY recovery review and branch protection). |
-| T7 | **Compromised app dependency steals CI decryption key** | `segel run` strips `SEGEL_KEY`/`SEGEL_IDENTITY_FILE` and uses `syscall.Exec` (`execve`) + `RLIMIT_CORE=0`/`PR_SET_DUMPABLE=0`. Hardened mode (`SEGEL_IDENTITY_FILE` + `--consume-identity`) wipes & unlinks the key file before `execve`. | Under `SEGEL_KEY` mode, stripping stops accidental env dumps (Sentry/crash logs/subprocesses), **not** a malicious same-UID dependency reading the parent CI shell's `/proc/$PPID/environ`. Use hardened `--consume-identity` mode for single-command prod deploys when defending against malicious dependencies. |
+| T7 | **Application or test logs credentials** | `run` strips its identity variables. `--inject` limits which sealed variables are merged. `--consume-identity` removes a disposable file before launch. | A command can disclose its environment and access files available to its user. Isolate untrusted code from credentials. The parent job can still hold the identity in `SEGEL_KEY`. Other key copies and crash reports remain sensitive. |
 | T8 | **Temp file / editor leak during `segel edit`** | Private `0700` temp dir in `/dev/shm` → `$XDG_RUNTIME_DIR` → `$TMPDIR`; `vim`/`nvim` run with `-u NONE --noplugin -n -i NONE` (plus `-U NONE` on `gvim`/`mvim`/`vim -g`), blocking init scripts, AI autocomplete plugins, LSPs, swap, undo, shada, and modelines; expanded GUI/IDE/Emacs warnings + immediate-exit detection; best-effort overwrite & unlink on exit/signals. | Linux tmpfs pages can still be swapped out if encrypted swap is off; macOS `$TMPDIR` sits on APFS/SSD where overwrite is ineffective against CoW (relies on FileVault/FDE). |
 | T9 | **Bus factor = 1 (lost laptop locks out `prod`)** | `segel check` warns when any environment has < 2 non-CI recipients; docs prescribe an offline `recovery` PQ key in a team password vault/safe. | Operational discipline to generate and safely store the offline recovery key. |
 | T10 | **Local developer laptop theft** | Optional `--passphrase` (`age` scrypt work factor 18) encrypts `identity.key` at rest, paired with OS full-disk encryption; split identities (unencrypted default `identity.key` for `dev`/`staging` + passphrase-protected `-i ~/.config/segel/prod.key` scoped to `prod`) isolate high-value environments without sacrificing daily dev ergonomics. | Unencrypted `0600` keyfile trades at-rest passphrase protection for zero-prompt ergonomics (explicit user choice). |

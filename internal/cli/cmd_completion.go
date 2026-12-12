@@ -39,7 +39,7 @@ _segel_completions() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local global_flags="-i --identity --max-size -y --yes --strict-perms -h --help -v --version"
-    local commands="keygen pubkey key init status hook recipient rekey env seal edit rm mv set unset get run export decrypt diff merge check completion version help"
+    local commands="keygen pubkey key init status doctor hook recipient rekey env seal edit rm mv set unset get run export decrypt diff merge check completion version help"
 
     # Find command and optional subcommand skipping global flags.
     local i=1
@@ -77,7 +77,7 @@ _segel_completions() {
             COMPREPLY=( $(compgen -W "human ci recovery" -- "$cur") )
             return 0
             ;;
-        -i|--identity|-o|--out|--file|--against)
+        -i|--identity|-o|--out|--file|--against|--prod-public-key)
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
@@ -137,7 +137,10 @@ _segel_completions() {
             [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "--passphrase --ci --stdout -o --out --force $global_flags" -- "$cur") )
             ;;
         init)
-            [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "--single --envs --name --no-hook $global_flags" -- "$cur") )
+            [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "--single --envs --name --prod-public-key --no-hook $global_flags" -- "$cur") )
+            ;;
+        doctor)
+            [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "--strict $global_flags" -- "$cur") )
             ;;
         rekey)
             [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "-e --env --all --force --rotate-token --recover-token-mismatch --confirm-token-recovery --allow-dirty $global_flags" -- "$cur") )
@@ -172,13 +175,13 @@ _segel_completions() {
             [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "-e --env --file --raw $global_flags" -- "$cur") )
             ;;
         run)
-            [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "-e --env --file --override --strict --consume-identity $global_flags" -- "$cur") )
+            [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "-e --env --file --inject --override --strict --consume-identity $global_flags" -- "$cur") )
             ;;
         export)
             [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "-e --env --file --format -o --out --force $global_flags" -- "$cur") )
             ;;
         check)
-            [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "--staged --all --range --base --decrypt -e --env $global_flags" -- "$cur") )
+            [[ "$cur" == -* ]] && COMPREPLY=( $(compgen -W "--staged --all --range --base --decrypt --recovery -e --env $global_flags" -- "$cur") )
             ;;
     esac
 }
@@ -195,6 +198,7 @@ _segel() {
         'pubkey:Print the active identity public key (age1pq1...)'
         'key:Protect or unprotect an identity file with a passphrase'
         'init:Initialize .segel.toml, .gitattributes, and .gitignore'
+        'doctor:Check local permissions, hook and recovery setup'
         'status:Show active identity, decryptable envs, hooks, and warnings'
         'hook:Install fail-closed Git pre-commit hook'
         'recipient:Manage recipients (add, remove, rotate, list)'
@@ -295,9 +299,21 @@ _segel() {
                     _arguments \
                         '(-e --env)'{-e,--env}'[Target environment]:env:' \
                         '--file[Explicit sealed file]:file:_files -g "*.segel"' \
+                        '*--inject[Add only this sealed key]:key:' \
                         '--override[Override existing process env vars]' \
                         '--strict[Fail on shadowed env vars]' \
                         '--consume-identity[Wipe and unlink SEGEL_IDENTITY_FILE before exec]'
+                    ;;
+                init)
+                    _arguments \
+                        '--single[Create a single environment]' \
+                        '--envs[Comma-separated environments]:envs:' \
+                        '--name[Local recipient name]:name:' \
+                        '--prod-public-key[Separate production public key]:file:_files' \
+                        '--no-hook[Skip hook installation]'
+                    ;;
+                doctor)
+                    _arguments '--strict[Fail on warnings]'
                     ;;
                 check)
                     _arguments \
@@ -305,8 +321,9 @@ _segel() {
                         '--all[Check full HEAD tree]' \
                         '--range[Check commit range <base>..HEAD]:range:' \
                         '--base[Base ref for security diff]:rev:' \
+                        '--recovery[Verify a recovery identity against HEAD]' \
                         '--decrypt[Key-bearing AEAD + rcpt check]' \
-                        '(-e --env)'{-e,--env}'[Environment for --decrypt]:env:'
+                        '(-e --env)'{-e,--env}'[Environment for --decrypt or --recovery]:env:'
                     ;;
             esac
             ;;
@@ -317,13 +334,14 @@ compdef _segel segel
 `
 
 const fishCompletionScript = `# segel fish completion (static, safe — zero dynamic repo evaluation)
-set -l segel_cmds keygen pubkey key init status hook recipient rekey env seal edit rm mv set unset get run export decrypt diff merge check completion version help
+set -l segel_cmds keygen pubkey key init status doctor hook recipient rekey env seal edit rm mv set unset get run export decrypt diff merge check completion version help
 
 complete -c segel -f
 complete -c segel -n "not __fish_seen_subcommand_from $segel_cmds" -a "keygen" -d "Generate a hybrid PQ identity"
 complete -c segel -n "not __fish_seen_subcommand_from $segel_cmds" -a "pubkey" -d "Print active public key"
 complete -c segel -n "not __fish_seen_subcommand_from $segel_cmds" -a "key" -d "Protect or unprotect identity key"
 complete -c segel -n "not __fish_seen_subcommand_from $segel_cmds" -a "init" -d "Initialize .segel.toml, .gitattributes, .gitignore"
+complete -c segel -n "not __fish_seen_subcommand_from $segel_cmds" -a "doctor" -d "Check local permissions, hook and recovery setup"
 complete -c segel -n "not __fish_seen_subcommand_from $segel_cmds" -a "status" -d "Show identity, envs, hooks, warnings"
 complete -c segel -n "not __fish_seen_subcommand_from $segel_cmds" -a "hook" -d "Install Git pre-commit hook"
 complete -c segel -n "not __fish_seen_subcommand_from $segel_cmds" -a "recipient" -d "Manage recipients"
@@ -357,7 +375,11 @@ complete -c segel -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 complete -c segel -n "__fish_seen_subcommand_from edit rm mv decrypt diff merge" -a "(__fish_complete_suffix .segel)"
 complete -c segel -n "__fish_seen_subcommand_from seal" -F
 
-# Enum flags
+# Command flags
+complete -c segel -n "__fish_seen_subcommand_from init" -l prod-public-key -r -F -d "Separate production public key"
+complete -c segel -n "__fish_seen_subcommand_from doctor" -l strict -d "Fail on warnings"
+complete -c segel -n "__fish_seen_subcommand_from check" -l recovery -d "Verify a recovery identity against HEAD"
+complete -c segel -n "__fish_seen_subcommand_from run" -l inject -x -d "Add only this sealed key (repeatable)"
 complete -c segel -n "__fish_seen_subcommand_from export" -l format -xa "dotenv shell json"
 complete -c segel -n "__fish_seen_subcommand_from seal" -l kind -xa "env file"
 complete -c segel -n "__fish_seen_subcommand_from recipient" -l role -xa "human ci recovery"

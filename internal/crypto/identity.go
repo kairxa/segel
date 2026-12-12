@@ -29,6 +29,9 @@ const (
 
 var reDevFD = regexp.MustCompile(`^(/dev/fd|/proc/self/fd)/[0-9]+$`)
 
+// IsDescriptorPath identifies the special identity inputs that bypass file mode checks.
+func IsDescriptorPath(path string) bool { return reDevFD.MatchString(path) }
+
 // ErrInterrupted is returned when interactive passphrase entry is interrupted
 // by SIGINT or SIGTERM, allowing callers to run deferred cleanup cleanly.
 type ErrInterrupted struct {
@@ -221,12 +224,22 @@ func readSidecarPub(pubPath string) (string, bool, error) {
 	return r.String(), true, nil
 }
 
+// ReadRecipientFile accepts only a standalone hybrid public key. Never
+// include parser errors here, since a user might supply a private key file.
+func ReadRecipientFile(path string) (string, error) {
+	pub, found, err := readSidecarPub(path)
+	if err != nil || !found {
+		return "", errors.New("expected a readable regular file containing one age1pq1 public key (use the .pub file)")
+	}
+	return pub, nil
+}
+
 // ReadPublicKey returns the public key for keyPath. If keyPath is unencrypted,
 // loads and cross-checks it against the companion .pub sidecar (if present) so
 // a stale .pub is never silently trusted. If keyPath is passphrase-protected,
 // returns the safely verified companion .pub without prompting.
 func ReadPublicKey(keyPath string) (string, error) {
-	if !reDevFD.MatchString(keyPath) {
+	if !IsDescriptorPath(keyPath) {
 		pubStr, hasSidecar, err := readSidecarPub(PubPathForKey(keyPath))
 		if err != nil {
 			return "", err
@@ -293,7 +306,7 @@ func ResolveIdentity(opts ResolveOptions) (*LoadedIdentity, error) {
 // LoadIdentityFromFile reads, permission-checks, optionally decrypts (scrypt),
 // parses, and cross-checks a hybrid PQ identity file.
 func LoadIdentityFromFile(path string, src IdentitySource, opts ResolveOptions) (*LoadedIdentity, error) {
-	isFD := reDevFD.MatchString(path) // Checked on UNCLEANED path string!
+	isFD := IsDescriptorPath(path) // Checked on UNCLEANED path string!
 
 	var raw []byte
 	if isFD {

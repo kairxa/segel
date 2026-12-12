@@ -31,15 +31,18 @@ type Options struct {
 	Range           string // required when Mode == ModeRange
 	BaseRev         string // optional --base <sha> for SecurityDiff
 	DecryptEnv      string // optional --decrypt -e <env> for key-bearing check
+	Recovery        bool   // require a recovery recipient and a nonempty committed environment
 	Identity        *age.HybridIdentity
 	MaxPayloadBytes int64
 }
 
 // Result collects all fail-closed errors, non-fatal warnings, and security diffs.
 type Result struct {
-	Errors       []string
-	Warnings     []string
-	SecurityDiff []string
+	Errors        []string
+	Warnings      []string
+	SecurityDiff  []string
+	Commit        string // pinned snapshot for ModeAll
+	VerifiedFiles int    // files in a successfully decrypted environment
 }
 
 func (r *Result) OK() bool {
@@ -69,6 +72,9 @@ func lowerCounterpartsMap(cfg *config.Config) map[string]string {
 
 // Run executes all fail-closed security checks against the selected Git source.
 func Run(opts Options) (*Result, error) {
+	if opts.Recovery && (opts.Mode != ModeAll || opts.BaseRev != "" || opts.Range != "" || opts.DecryptEnv == "" || opts.Identity == nil) {
+		return nil, errors.New("recovery requires a HEAD-only check with an environment and identity")
+	}
 	if opts.RepoRoot == "" {
 		return nil, errors.New("empty RepoRoot")
 	}
@@ -112,11 +118,16 @@ func Run(opts Options) (*Result, error) {
 		if !hasHead {
 			return nil, errors.New("repository has no commits yet (unborn HEAD); use 'segel check --staged' before your first commit")
 		}
-		entries, err := git.TreeEntries(opts.RepoRoot, "HEAD")
+		// Use the same immutable snapshot for the tree, attributes and receipt.
+		res.Commit, err = git.VerifyCommitRev(opts.RepoRoot, "HEAD")
+		if err != nil {
+			return nil, err
+		}
+		entries, err := git.TreeEntries(opts.RepoRoot, res.Commit)
 		if err != nil {
 			return nil, fmt.Errorf("read HEAD tree: %w", err)
 		}
-		cfg, err := validateSnapshot(opts.RepoRoot, entries, false, "HEAD", res)
+		cfg, err := validateSnapshot(opts.RepoRoot, entries, false, res.Commit, res)
 		if err != nil {
 			return nil, err
 		}
@@ -175,8 +186,26 @@ func Run(opts Options) (*Result, error) {
 		if opts.Identity == nil {
 			return nil, errors.New("--decrypt requires a loaded hybrid PQ identity")
 		}
+		if opts.Recovery {
+			env, ok := activeCfg.Environments[opts.DecryptEnv]
+			if !ok || len(env.Files) == 0 {
+				res.addErr("recovery needs at least one committed sealed file in environment %q", opts.DecryptEnv)
+				return res, nil
+			}
+			pub := opts.Identity.Recipient().String()
+			if !slices.ContainsFunc(env.Recipients, func(name string) bool {
+				r := activeCfg.Recipients[name]
+				return r.Role == config.RoleRecovery && r.Key == pub
+			}) {
+				res.addErr("the selected identity is not a recovery recipient for %q in the committed configuration", opts.DecryptEnv)
+				return res, nil
+			}
+		}
 		if err := validateDecryptEnv(opts.RepoRoot, activeCfg, activeEntries, opts.DecryptEnv, opts.Identity, opts.MaxPayloadBytes, res); err != nil {
 			return nil, err
+		}
+		if res.OK() {
+			res.VerifiedFiles = len(activeCfg.Environments[opts.DecryptEnv].Files)
 		}
 	}
 

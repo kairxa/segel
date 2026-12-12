@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -20,12 +21,13 @@ func (a *App) cmdRun(args []string) error {
 	// SetInterspersed(false) ensures flags belonging to `<cmd>` are never parsed by segel!
 	fs.SetInterspersed(false)
 	var envFlag string
-	var extraFiles []string
+	var extraFiles, inject []string
 	var override, strictFlag, consumeIdentity bool
 	fs.StringVarP(&envFlag, "env", "e", "", "environment to decrypt")
 	fs.StringArrayVar(&extraFiles, "file", nil, "explicit sealed .env file(s) to load (may be repeated; literal filenames)")
+	fs.StringArrayVar(&inject, "inject", nil, "add only this sealed `KEY` (repeat for more, default all). All inputs are checked and inherited variables remain")
 	fs.BoolVar(&override, "override", false, "let sealed secrets override existing process env vars")
-	fs.BoolVar(&strictFlag, "strict", false, "fail closed if any existing process env var shadows a sealed secret (default in CI unless --override)")
+	fs.BoolVar(&strictFlag, "strict", false, "fail if an inherited variable shadows a selected sealed key (default in CI unless --override)")
 	fs.BoolVar(&consumeIdentity, "consume-identity", false, "wipe & unlink SEGEL_IDENTITY_FILE before execve (only valid with SEGEL_IDENTITY_FILE)")
 
 	if help, err := parseFlags(fs, args); err != nil {
@@ -36,9 +38,13 @@ func (a *App) cmdRun(args []string) error {
 	if strictFlag && override {
 		return usageErr("--strict and --override are mutually exclusive")
 	}
+	requested, err := parseInjectKeys(inject)
+	if err != nil {
+		return err
+	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		return usageErr("usage: segel run [-e <env>] [--file <path.segel>...] [--override] [--strict] [--consume-identity] -- <cmd> [args...]")
+		return usageErr("usage: segel run [-e <env>] [--file <path.segel>...] [--inject KEY]... [--override] [--strict] [--consume-identity] -- <cmd> [args...]")
 	}
 
 	repoRoot, cfg, err := a.findRepoAndConfig()
@@ -78,8 +84,26 @@ func (a *App) cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := dotenv.ValidateKeysSafe(entries, cfg.Run.AllowDangerousEnv); err != nil {
+	if err := validateRunKeys(entries, cfg.Run.AllowDangerousEnv); err != nil {
+		if requested != nil {
+			return fmt.Errorf("--inject checks all loaded keys before selection: %w", err)
+		}
 		return err
+	}
+	// ParseMultiple guarantees unique keys. Match against sealed inputs only,
+	// before inherited variables can satisfy or shadow a requested name.
+	if requested != nil {
+		selected := make([]dotenv.Entry, 0, len(requested))
+		for _, e := range entries {
+			if _, ok := requested[e.Key]; ok {
+				selected = append(selected, e)
+				delete(requested, e.Key)
+			}
+		}
+		if len(requested) != 0 {
+			return fmt.Errorf("--inject keys missing from sealed inputs: %s", strings.Join(slices.Sorted(maps.Keys(requested)), ", "))
+		}
+		entries = selected
 	}
 
 	// Build clean child environment: clone os.Environ(), strip SEGEL_KEY & SEGEL_IDENTITY_FILE!
@@ -91,7 +115,7 @@ func (a *App) cmdRun(args []string) error {
 		if !ok {
 			continue
 		}
-		if k == "SEGEL_KEY" || k == "SEGEL_IDENTITY_FILE" {
+		if isIdentityVar(k) {
 			continue
 		}
 		if _, exists := envMap[k]; !exists {
@@ -123,10 +147,14 @@ func (a *App) cmdRun(args []string) error {
 	effectiveStrict := strictFlag || (IsCI() && !override)
 	if len(shadowed) > 0 {
 		slices.Sort(shadowed)
-		if effectiveStrict {
-			return fmt.Errorf("refusing to run: existing environment variables shadow sealed secrets: %s (unset them or pass --override explicitly)", strings.Join(shadowed, ", "))
+		scope := ""
+		if requested != nil {
+			scope = "selected "
 		}
-		fmt.Fprintf(a.Stderr, "segel: warning: existing process environment shadows sealed keys (kept existing values; pass --override to replace): %s\n", strings.Join(shadowed, ", "))
+		if effectiveStrict {
+			return fmt.Errorf("refusing to run: existing environment variables shadow %ssealed secrets: %s (unset them or pass --override explicitly)", scope, strings.Join(shadowed, ", "))
+		}
+		fmt.Fprintf(a.Stderr, "segel: warning: existing process environment shadows %ssealed keys (kept existing values; pass --override to replace): %s\n", scope, strings.Join(shadowed, ", "))
 	}
 
 	childEnv := make([]string, 0, len(order))
@@ -155,6 +183,41 @@ func (a *App) cmdRun(args []string) error {
 		return &ExitError{Code: code, Err: err}
 	}
 	return nil
+}
+
+func isIdentityVar(key string) bool {
+	return key == "SEGEL_KEY" || key == "SEGEL_IDENTITY_FILE"
+}
+
+func parseInjectKeys(names []string) (map[string]struct{}, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	keys := make(map[string]struct{}, len(names))
+	for i, name := range names {
+		// A mistaken KEY=value argument must never appear in diagnostics.
+		if !dotenv.ValidKey(name) {
+			return nil, usageErr("invalid --inject #%d: repeat --inject KEY for each literal variable name (no values, commas or patterns)", i+1)
+		}
+		if isIdentityVar(name) {
+			return nil, usageErr("--inject #%d names a reserved Segel identity variable", i+1)
+		}
+		if _, dup := keys[name]; dup {
+			return nil, usageErr("--inject #%d repeats a variable name", i+1)
+		}
+		keys[name] = struct{}{}
+	}
+	return keys, nil
+}
+
+func validateRunKeys(entries []dotenv.Entry, allowlist []string) error {
+	// The same names stripped from the parent are reserved even if allowlisted.
+	for _, e := range entries {
+		if isIdentityVar(e.Key) {
+			return fmt.Errorf("refusing reserved Segel identity variable %q in sealed inputs", e.Key)
+		}
+	}
+	return dotenv.ValidateKeysSafe(entries, allowlist)
 }
 
 func (a *App) cmdExport(args []string) error {

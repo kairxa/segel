@@ -20,6 +20,9 @@ import (
 )
 
 const segelHookMarker = "# segel-managed-hook"
+const segelHookScript = "#!/bin/sh\nset -e\n" + segelHookMarker + "\nexec segel check --staged\n"
+
+func isProduction(name string) bool { return name == "prod" || name == "production" }
 
 var managedGitignoreLines = []string{
 	".env",
@@ -36,11 +39,12 @@ var managedGitignoreLines = []string{
 func (a *App) cmdInit(args []string) error {
 	fs := a.newFlagSet("init")
 	var single bool
-	var envsCSV, rcptName string
+	var envsCSV, rcptName, prodPublicKey string
 	var noHook bool
 	fs.BoolVar(&single, "single", false, "create a single 'default' environment")
 	fs.StringVar(&envsCSV, "envs", "", "comma-separated environment names (default: dev,staging,prod)")
 	fs.StringVar(&rcptName, "name", "", "recipient name for your local identity (defaults to OS username)")
+	fs.StringVar(&prodPublicKey, "prod-public-key", "", "use a distinct public key `FILE` for prod and production (requires an existing development identity)")
 	fs.BoolVar(&noHook, "no-hook", false, "skip installing the Git pre-commit hook")
 	if help, err := parseFlags(fs, args); err != nil {
 		return err
@@ -86,14 +90,39 @@ func (a *App) cmdInit(args []string) error {
 		initEnvs = []string{"dev", "staging", "prod"}
 	}
 
-	// Resolve caller's local public key (offering keygen if absent).
-	pubKey, err := a.resolveOrCreateLocalPubkey()
-	if err != nil {
-		return err
-	}
-
 	if rcptName == "" {
 		rcptName = defaultRecipientName()
+	}
+	var hasProd, hasOther bool
+	for _, name := range initEnvs {
+		if isProduction(name) {
+			hasProd = true
+		} else {
+			hasOther = true
+		}
+	}
+	var pubKey, prodKey string
+	if fs.Changed("prod-public-key") {
+		if prodPublicKey == "" || !hasProd || !hasOther {
+			return usageErr("--prod-public-key requires a public key file, prod or production, and a non-production environment")
+		}
+		prodKey, err = crypto.ReadRecipientFile(prodPublicKey)
+		if err != nil {
+			return usageErr("--prod-public-key: %v", err)
+		}
+		// Never create either identity as a side effect of split setup.
+		pubKey, _, err = a.probeActivePubkey()
+		if err != nil {
+			return cryptoErr(errors.New("cannot read the development public key (run segel keygen or select an existing identity with -i)"))
+		}
+		if pubKey == prodKey {
+			return usageErr("--prod-public-key must differ from the development public key")
+		}
+	} else {
+		pubKey, err = a.resolveOrCreateLocalPubkey()
+		if err != nil {
+			return err
+		}
 	}
 
 	var repoIDBytes [16]byte
@@ -103,8 +132,12 @@ func (a *App) cmdInit(args []string) error {
 
 	envs := make(map[string]config.EnvConfig, len(initEnvs))
 	for _, name := range initEnvs {
+		alias := rcptName
+		if prodKey != "" && isProduction(name) {
+			alias += "-prod"
+		}
 		envs[name] = config.EnvConfig{
-			Recipients: []string{rcptName},
+			Recipients: []string{alias},
 			Files:      nil,
 		}
 	}
@@ -120,6 +153,9 @@ func (a *App) cmdInit(args []string) error {
 		},
 	}
 
+	if prodKey != "" {
+		cfg.Recipients[rcptName+"-prod"] = config.RecipientEntry{Key: prodKey, Role: config.RoleHuman}
+	}
 	rawCfg, err := config.MarshalCanonical(cfg)
 	if err != nil {
 		return err
@@ -143,6 +179,11 @@ func (a *App) cmdInit(args []string) error {
 
 	fmt.Fprintf(a.Stdout, "Initialized %s (repo_id=%s, envs=%s, recipient=%s)\n",
 		config.ConfigFileName, cfg.RepoID, strings.Join(envNames(cfg), ","), rcptName)
+	if prodKey != "" {
+		fmt.Fprintf(a.Stdout, "Production recipient: %s-prod (separate key)\n", rcptName)
+	} else if hasProd && hasOther {
+		fmt.Fprintln(a.Stderr, "segel: warning: production shares a key with other environments. Separate recipients before sealing production secrets (see segel doctor).")
+	}
 
 	// Offer or install pre-commit hook when inside a Git repo.
 	if !noHook && git.VerifyToplevelMatches(cwd) == nil {
@@ -335,8 +376,7 @@ func (a *App) installPreCommitHook(repoRoot string, force bool) error {
 		return err
 	}
 
-	script := "#!/bin/sh\nset -e\n" + segelHookMarker + "\nexec segel check --staged\n"
-	if err := fsutil.WriteAtomicExternal(hookPath, []byte(script), 0755); err != nil {
+	if err := fsutil.WriteAtomicExternal(hookPath, []byte(segelHookScript), 0755); err != nil {
 		return fmt.Errorf("write pre-commit hook: %w", err)
 	}
 	fmt.Fprintf(a.Stdout, "Installed pre-commit hook at %s\n", hookPath)

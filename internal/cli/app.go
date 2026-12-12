@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the semantic version string (overrideable via -ldflags).
-var Version = "0.2.1"
+var Version = "0.3.0"
 
 // Exit codes (stable contract).
 const (
@@ -244,6 +244,8 @@ func Run(args []string, origCore proc.CoreLimitState, stdin io.Reader, stdout, s
 		return app.cmdKey(subArgs)
 	case "init":
 		return app.cmdInit(subArgs)
+	case "doctor":
+		return app.cmdDoctor(subArgs)
 	case "status":
 		return app.cmdStatus(subArgs)
 	case "hook":
@@ -526,6 +528,7 @@ Setup & Keys:
   pubkey      Print the active identity's public key (age1pq1...)
   key         Protect or unprotect an identity file with a passphrase
   init        Initialize .segel.toml, .gitattributes, and .gitignore
+  doctor      Check local permissions, Git hook, key separation and recovery setup
   status      Show active identity, decryptable envs, hooks, and warnings
   hook        Install fail-closed Git pre-commit hook
 
@@ -542,14 +545,14 @@ Secrets & Consumption:
   get         Print a single key value from a sealed kind=env file
   rm          Remove a managed .segel file from .segel.toml and disk
   mv          Move a managed .segel file and re-bind its header path
-  run         Decrypt env secrets into memory and exec a command
+  run         Run with sealed variables (repeat --inject KEY to select)
   export      Export decrypted env secrets (dotenv, shell, or json)
   decrypt     Decrypt a .segel file to stdout or a gitignored file
   diff        Diff a .segel file across Git revisions (keys-only by default)
   merge       Resolve a Git conflict on a .segel file
 
 Verification & Shell:
-  check       Run fail-closed Git/CI secret and PQC integrity checks
+  check       Check Git snapshots or test a backup with --recovery
   completion  Output static shell completion script (bash, zsh, fish)
   version     Print segel version
 

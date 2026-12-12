@@ -8,19 +8,28 @@ import (
 	"filippo.io/age"
 	"github.com/kairxa/segel/internal/check"
 	"github.com/kairxa/segel/internal/config"
+	"github.com/kairxa/segel/internal/crypto"
 	"github.com/kairxa/segel/internal/git"
 )
 
+func sealedFileCount(n int) string {
+	if n == 1 {
+		return "1 sealed file"
+	}
+	return fmt.Sprintf("%d sealed files", n)
+}
+
 func (a *App) cmdCheck(args []string) error {
 	fs := a.newFlagSet("check")
-	var staged, allMode, decryptFlag bool
+	var staged, allMode, decryptFlag, recovery bool
 	var rangeSpec, baseRev, envName string
 	fs.BoolVar(&staged, "staged", false, "check staged Git index (used by pre-commit hook)")
 	fs.BoolVar(&allMode, "all", false, "check full HEAD tree")
 	fs.StringVar(&rangeSpec, "range", "", "check every commit in <base>..HEAD (e.g. origin/main..HEAD)")
 	fs.StringVar(&baseRev, "base", "", "base commit/ref for config security-diff notice")
 	fs.BoolVar(&decryptFlag, "decrypt", false, "perform full key-bearing AEAD + context + exact rcpt check (requires -e <env>)")
-	fs.StringVarP(&envName, "env", "e", "", "environment name for --decrypt")
+	fs.BoolVar(&recovery, "recovery", false, "verify every file at HEAD using an explicit recovery identity (-i FILE -e ENV)")
+	fs.StringVarP(&envName, "env", "e", "", "environment name for --decrypt or --recovery")
 
 	if help, err := parseFlags(fs, args); err != nil {
 		return err
@@ -54,11 +63,21 @@ func (a *App) cmdCheck(args []string) error {
 		mode = check.ModeAll
 	}
 
+	if recovery {
+		if staged || fs.Changed("range") || fs.Changed("base") {
+			return usageErr("--recovery checks HEAD only and cannot be combined with --staged, --range or --base")
+		}
+		if envName == "" || a.Globals.IdentityPath == "" || crypto.IsDescriptorPath(a.Globals.IdentityPath) {
+			return usageErr("--recovery requires -e ENV and -i FILE pointing to a regular recovery identity file")
+		}
+		a.Globals.StrictPerms = true
+		decryptFlag = true
+	}
 	if decryptFlag && envName == "" {
 		return usageErr("--decrypt requires -e <env>")
 	}
 	if !decryptFlag && envName != "" {
-		return usageErr("-e/--env is only used with --decrypt")
+		return usageErr("-e/--env requires --decrypt or --recovery")
 	}
 
 	// Find repo root via .segel.toml or Git toplevel (so `check --staged` still
@@ -94,6 +113,7 @@ func (a *App) cmdCheck(args []string) error {
 		Range:           rangeSpec,
 		BaseRev:         baseRev,
 		DecryptEnv:      envName,
+		Recovery:        recovery,
 		Identity:        id,
 		MaxPayloadBytes: int64(a.Globals.MaxSize),
 	})
@@ -115,6 +135,10 @@ func (a *App) cmdCheck(args []string) error {
 			fmt.Fprintf(a.Stderr, "segel check: FAIL: %s\n", e)
 		}
 		return &ExitError{Code: ExitRuntime, Err: errors.New("check failed"), Silent: true}
+	}
+	if recovery {
+		_, err := fmt.Fprintf(a.Stdout, "Recovery verified for %s at %s (%s)\n", envName, res.Commit, sealedFileCount(res.VerifiedFiles))
+		return err
 	}
 	fmt.Fprintf(a.Stdout, "segel check (%s): OK\n", mode)
 	return nil
