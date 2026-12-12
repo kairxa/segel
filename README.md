@@ -258,8 +258,10 @@ Use `--consume-identity` only with a disposable `SEGEL_IDENTITY_FILE`. Segel att
 
 ## Using Segel with Coding Agents
 
+Segel encrypts secrets at rest. Commands launched with `segel run` receive plaintext values in their process environment; Segel does not isolate those values from the command it runs.
+
 - For untrusted code or agents, use a workspace without real credentials or access to private keys. Prefer synthetic data and keyless checks such as `segel check --staged` or `segel check --all`.
-- A trusted test command or its dependencies can print, store or forward every value they receive. An agent with access to a usable identity can invoke Segel itself. Keep production keys outside that workspace.
+- Use real secrets only with trusted, reviewed commands. Commands and their dependencies can print, store or forward any values they receive. An agent with access to a usable identity can invoke Segel itself. Keep production keys outside that workspace.
 - For trusted reviews, `segel diff` and `segel env check-keys` can show names without values. Avoid `diff --values`, `diff --text`, `get`, `decrypt` and `export` in shared logs.
 
 ## GitLab CI/CD Example
