@@ -183,21 +183,24 @@ func IsCI() bool {
 
 // App holds I/O streams, startup state, and parsed global flags.
 type App struct {
-	Stdin            io.Reader
-	Stdout           io.Writer
-	Stderr           io.Writer
-	OrigCore         proc.CoreLimitState
-	Globals          GlobalOpts
-	secretPromptFunc func(prompt string) ([]byte, error) // nil in production -> crypto.ReadSecretValueTTY
+	Stdin              io.Reader
+	Stdout             io.Writer
+	Stderr             io.Writer
+	OrigCore           proc.CoreLimitState
+	StartupIgnoredSigs map[os.Signal]bool
+	Globals            GlobalOpts
+	writeRunFile       func(*fsutil.EphemeralDir, int, string, []byte) (string, error) // nil uses EphemeralDir.WriteFile
+	secretPromptFunc   func(prompt string) ([]byte, error)                             // nil in production -> crypto.ReadSecretValueTTY
 }
 
 // Run is the main CLI entrypoint.
 func Run(args []string, origCore proc.CoreLimitState, stdin io.Reader, stdout, stderr io.Writer) error {
 	app := &App{
-		Stdin:    stdin,
-		Stdout:   stdout,
-		Stderr:   stderr,
-		OrigCore: origCore,
+		Stdin:              stdin,
+		Stdout:             stdout,
+		Stderr:             stderr,
+		OrigCore:           origCore,
+		StartupIgnoredSigs: proc.CaptureIgnoredSignals(),
 		Globals: GlobalOpts{
 			MaxSize: SizeValue(crypto.DefaultMaxPayloadBytes),
 		},

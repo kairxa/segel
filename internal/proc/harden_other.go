@@ -11,9 +11,10 @@ import (
 // CoreLimitState stores the process's original soft/hard RLIMIT_CORE values
 // so segel run can restore the soft limit immediately before execve.
 type CoreLimitState struct {
-	OrigCur uint64
-	Max     uint64
-	Saved   bool
+	OrigCur  uint64
+	Max      uint64
+	Saved    bool
+	Hardened bool
 }
 
 // HardenProcess lowers only the soft RLIMIT_CORE to 0 (preserving Max so
@@ -35,6 +36,7 @@ func HardenProcess() (CoreLimitState, error) {
 			return state, fmt.Errorf("setrlimit RLIMIT_CORE=0: %w", err)
 		}
 	}
+	state.Hardened = true
 	return state, nil
 }
 

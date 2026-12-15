@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/signal"
 	"slices"
 	"strings"
 
@@ -17,15 +18,23 @@ import (
 )
 
 func (a *App) cmdRun(args []string) error {
+	return a.cmdRunWithPID(args, os.Getpid())
+}
+
+func (a *App) cmdRunWithPID(args []string, pid int) error {
 	fs := a.newFlagSet("run")
 	// SetInterspersed(false) ensures flags belonging to `<cmd>` are never parsed by segel!
 	fs.SetInterspersed(false)
 	var envFlag string
-	var extraFiles, inject []string
+	var extraFiles, inject, fileEnv []string
+	var noEnv, allowDisk bool
 	var override, strictFlag, consumeIdentity bool
 	fs.StringVarP(&envFlag, "env", "e", "", "environment to decrypt")
 	fs.StringArrayVar(&extraFiles, "file", nil, "explicit sealed .env file(s) to load (may be repeated; literal filenames)")
 	fs.StringArrayVar(&inject, "inject", nil, "add only this sealed `KEY` (repeat for more, default all). All inputs are checked and inherited variables remain")
+	fs.StringArrayVar(&fileEnv, "file-env", nil, "set VAR to the temporary plaintext path of VAR=<path.segel> (repeatable)")
+	fs.BoolVar(&noEnv, "no-env", false, "skip sealed env files when using --file-env")
+	fs.BoolVar(&allowDisk, "allow-disk-temp", false, "allow disk-backed --file-env temporary files in CI")
 	fs.BoolVar(&override, "override", false, "let sealed secrets override existing process env vars")
 	fs.BoolVar(&strictFlag, "strict", false, "fail if an inherited variable shadows a selected sealed key (default in CI unless --override)")
 	fs.BoolVar(&consumeIdentity, "consume-identity", false, "wipe & unlink SEGEL_IDENTITY_FILE before execve (only valid with SEGEL_IDENTITY_FILE)")
@@ -38,13 +47,27 @@ func (a *App) cmdRun(args []string) error {
 	if strictFlag && override {
 		return usageErr("--strict and --override are mutually exclusive")
 	}
+	supervised := len(fileEnv) > 0
+	if !supervised && (fs.Changed("no-env") || fs.Changed("allow-disk-temp")) {
+		return usageErr("--no-env and --allow-disk-temp require --file-env")
+	}
+	if supervised && fs.Changed("env") && envFlag == "" {
+		return usageErr("--env must not be empty with --file-env")
+	}
+	if noEnv && (len(extraFiles) > 0 || len(inject) > 0) {
+		return usageErr("--no-env cannot be combined with --file or --inject")
+	}
 	requested, err := parseInjectKeys(inject)
+	if err != nil {
+		return err
+	}
+	fileSpecs, fileKeys, err := parseFileEnvFlags(fileEnv, requested)
 	if err != nil {
 		return err
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		return usageErr("usage: segel run [-e <env>] [--file <path.segel>...] [--inject KEY]... [--override] [--strict] [--consume-identity] -- <cmd> [args...]")
+		return usageErr("usage: segel run [-e <env>] [--file <path.segel>...] [--inject KEY]... [--file-env VAR=<path.segel>...] [--no-env] [--allow-disk-temp] [--override] [--strict] [--consume-identity] -- <cmd> [args...]")
 	}
 
 	repoRoot, cfg, err := a.findRepoAndConfig()
@@ -52,15 +75,15 @@ func (a *App) cmdRun(args []string) error {
 		return err
 	}
 
-	targets, source, targetErr := a.resolveEnvTargets(repoRoot, cfg, envFlag, extraFiles)
+	targets, targetErr := a.resolveRunTargets(repoRoot, cfg, envFlag, extraFiles, fileSpecs, requested, noEnv)
 	if targetErr != nil && !consumeIdentity {
 		return targetErr
 	}
 	if consumeIdentity && os.Getenv("SEGEL_IDENTITY_FILE") == "" {
 		return cryptoErr(errors.New("--consume-identity requires SEGEL_IDENTITY_FILE"))
 	}
-	allowAuto := !consumeIdentity && source != "CI_ENVIRONMENT_NAME"
-	loaded, _, err := a.loadIdentityForEnv(repoRoot, cfg, singleTargetEnv(targets), allowAuto)
+	allowAuto := !consumeIdentity && targets.source != "CI_ENVIRONMENT_NAME"
+	loaded, _, err := a.loadIdentityForEnv(repoRoot, cfg, targets.envName, allowAuto)
 	if err != nil {
 		return err
 	}
@@ -91,11 +114,25 @@ func (a *App) cmdRun(args []string) error {
 	if targetErr != nil {
 		return targetErr
 	}
-	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, targets, loaded)
+	if supervised {
+		if pid == 1 {
+			return errors.New("--file-env cannot supervise as PID 1 (use docker run --init or tini)")
+		}
+		if !a.OrigCore.Hardened {
+			return errors.New("--file-env requires successful process hardening at startup")
+		}
+	}
+	allEntries, err := a.decryptInputs(repoRoot, cfg, targets.env, targets.files, loaded, supervised)
 	if err != nil {
 		return err
 	}
-	entries, err = selectEnvEntries(entries, requested, cfg.Run.AllowDangerousEnv)
+	defer targets.clearFiles()
+	for _, e := range allEntries {
+		if _, collision := fileKeys[e.Key]; collision {
+			return fmt.Errorf("--file-env %s conflicts with a loaded sealed env key", e.Key)
+		}
+	}
+	entries, err := selectEnvEntries(allEntries, requested, cfg.Run.AllowDangerousEnv)
 	if err != nil {
 		return err
 	}
@@ -119,7 +156,7 @@ func (a *App) cmdRun(args []string) error {
 	}
 
 	// Precedence: existing process env (os.LookupEnv, including empty "") wins unless --override.
-	var shadowed []string
+	var shadowedEnv, shadowedFileEnv []string
 	for _, e := range entries {
 		if _, existsInProc := os.LookupEnv(e.Key); existsInProc {
 			if override {
@@ -128,7 +165,7 @@ func (a *App) cmdRun(args []string) error {
 				}
 				envMap[e.Key] = e.Value
 			} else {
-				shadowed = append(shadowed, e.Key)
+				shadowedEnv = append(shadowedEnv, e.Key)
 			}
 			continue
 		}
@@ -138,22 +175,36 @@ func (a *App) cmdRun(args []string) error {
 		envMap[e.Key] = e.Value
 	}
 
+	for _, file := range targets.files {
+		if _, exists := envMap[file.key]; exists {
+			if !override {
+				shadowedFileEnv = append(shadowedFileEnv, file.key)
+			}
+			delete(envMap, file.key)
+		}
+	}
+	if len(shadowedFileEnv) > 0 {
+		slices.Sort(shadowedFileEnv)
+		return fmt.Errorf("existing environment variables shadow --file-env: %s (unset them or pass --override explicitly)", strings.Join(shadowedFileEnv, ", "))
+	}
 	effectiveStrict := strictFlag || (IsCI() && !override)
-	if len(shadowed) > 0 {
-		slices.Sort(shadowed)
+	if len(shadowedEnv) > 0 {
+		slices.Sort(shadowedEnv)
 		scope := ""
 		if requested != nil {
 			scope = "selected "
 		}
 		if effectiveStrict {
-			return fmt.Errorf("refusing to run: existing environment variables shadow %ssealed secrets: %s (unset them or pass --override explicitly)", scope, strings.Join(shadowed, ", "))
+			return fmt.Errorf("refusing to run: existing environment variables shadow %ssealed secrets: %s (unset them or pass --override explicitly)", scope, strings.Join(shadowedEnv, ", "))
 		}
-		fmt.Fprintf(a.Stderr, "segel: warning: existing process environment shadows %ssealed keys (kept existing values; pass --override to replace): %s\n", scope, strings.Join(shadowed, ", "))
+		fmt.Fprintf(a.Stderr, "segel: warning: existing process environment shadows %ssealed keys (kept existing values; pass --override to replace): %s\n", scope, strings.Join(shadowedEnv, ", "))
 	}
 
-	childEnv := make([]string, 0, len(order))
+	childEnv := make([]string, 0, len(order)+len(targets.files))
 	for _, k := range order {
-		childEnv = append(childEnv, k+"="+envMap[k])
+		if v, ok := envMap[k]; ok {
+			childEnv = append(childEnv, k+"="+v)
+		}
 	}
 
 	// Resolve binary path first so exit code 126/127 is preserved on failure
@@ -163,6 +214,19 @@ func (a *App) cmdRun(args []string) error {
 	binPath, exitCode, err := proc.ResolveCommand(cmdArgs[0], envMap["PATH"])
 	if err != nil {
 		return &ExitError{Code: exitCode, Err: err}
+	}
+
+	if supervised {
+		clear(envMap)
+		clear(baseEnv)
+		clear(entries)
+		clear(allEntries)
+		opts := proc.SuperviseOptions{
+			ResolvedPath: binPath, Argv: cmdArgs, Env: childEnv,
+			Stdin: a.Stdin, Stdout: a.Stdout, Stderr: a.Stderr,
+			IgnoredSigs: a.StartupIgnoredSigs,
+		}
+		return a.runSupervised(repoRoot, targets.files, allowDisk, opts, loaded, consumeNow)
 	}
 
 	// Consume SEGEL_IDENTITY_FILE explicitly before execve (returning error if wipe/unlink fails).
@@ -177,6 +241,149 @@ func (a *App) cmdRun(args []string) error {
 		return &ExitError{Code: code, Err: err}
 	}
 	return nil
+}
+
+type runFileTarget struct {
+	key     string
+	target  envTarget
+	payload []byte
+}
+
+type resolvedRunTargets struct {
+	envName, source string
+	env             []envTarget
+	files           []runFileTarget
+}
+
+func (r resolvedRunTargets) clearFiles() {
+	for i := range r.files {
+		clear(r.files[i].payload)
+		r.files[i].payload = nil
+	}
+}
+
+type fileEnvSpec struct{ key, path string }
+
+func parseFileEnvFlags(fileEnv []string, requested map[string]struct{}) ([]fileEnvSpec, map[string]struct{}, error) {
+	specs := make([]fileEnvSpec, 0, len(fileEnv))
+	keys := make(map[string]struct{}, len(fileEnv))
+	for i, raw := range fileEnv {
+		key, path, ok := strings.Cut(raw, "=")
+		if !ok || !dotenv.ValidKey(key) || path == "" {
+			return nil, nil, usageErr("invalid --file-env #%d: expected VAR=<path.segel>", i+1)
+		}
+		if dotenv.IsReservedIdentityKey(key) {
+			return nil, nil, usageErr("--file-env #%d names a reserved Segel identity variable", i+1)
+		}
+		if _, dup := keys[key]; dup {
+			return nil, nil, usageErr("duplicate --file-env variable %s", key)
+		}
+		if _, overlap := requested[key]; overlap {
+			return nil, nil, usageErr("--file-env %s overlaps with --inject", key)
+		}
+		keys[key] = struct{}{}
+		specs = append(specs, fileEnvSpec{key, path})
+	}
+	return specs, keys, nil
+}
+
+func (a *App) resolveRunTargets(root string, cfg *config.Config, envFlag string, extraFiles []string, fileEnv []fileEnvSpec, requested map[string]struct{}, noEnv bool) (resolvedRunTargets, error) {
+	var r resolvedRunTargets
+	if len(fileEnv) == 0 {
+		targets, source, err := a.resolveEnvTargets(root, cfg, envFlag, extraFiles)
+		return resolvedRunTargets{envName: singleTargetEnv(targets), source: source, env: targets}, err
+	}
+	r.envName = envFlag
+	for i, spec := range fileEnv {
+		key, path := spec.key, spec.path
+		if err := dotenv.ValidateKeysForConsumption([]dotenv.Entry{{Key: key}}, cfg.Run.AllowDangerousEnv); err != nil {
+			return r, usageErr("--file-env #%d: %v", i+1, err)
+		}
+		rel, err := a.resolveRepoRelPath(root, path)
+		if err != nil {
+			return r, err
+		}
+		env, f, found := cfg.FindFile(rel)
+		if !found || f.Kind != crypto.KindFile {
+			return r, fmt.Errorf("--file-env %q must be declared as kind=file in %s", rel, config.ConfigFileName)
+		}
+		if r.envName != "" && r.envName != env {
+			return r, fmt.Errorf("--file-env %q belongs to environment %q, expected %q", rel, env, r.envName)
+		}
+		r.envName = env
+		r.files = append(r.files, runFileTarget{key: key, target: envTarget{envName: env, relPath: rel, kind: crypto.KindFile}})
+	}
+	// Explicit file targets determine the identity and environment, even if
+	// SEGEL_ENV points elsewhere. Only opt in to env files when requested.
+	if noEnv || (envFlag == "" && len(extraFiles) == 0 && requested == nil) {
+		return r, nil
+	}
+	var err error
+	r.env, r.source, err = a.resolveEnvTargets(root, cfg, r.envName, extraFiles)
+	return r, err
+}
+
+func (a *App) runSupervised(root string, files []runFileTarget, allowDisk bool, opts proc.SuperviseOptions, loaded *crypto.LoadedIdentity, consumeNow func() error) error {
+	defer clear(opts.Env)
+	sigCh := make(chan os.Signal, 8)
+	for _, sig := range proc.SupervisedSignals {
+		if !opts.IgnoredSigs[sig] {
+			signal.Notify(sigCh, sig)
+		}
+	}
+	defer signal.Stop(sigCh)
+	opts.SigCh = sigCh
+
+	ephem, err := fsutil.CreateEphemeralDir(root, allowDisk, IsCI())
+	if err != nil {
+		return err
+	}
+	defer a.cleanupRunDir(ephem)
+	if !ephem.IsTmpfs {
+		fmt.Fprintln(a.Stderr, "segel: warning: --file-env temporary files may store plaintext on disk, secure erasure is not guaranteed")
+	}
+	write := a.writeRunFile
+	if write == nil {
+		write = (*fsutil.EphemeralDir).WriteFile
+	}
+	for i, file := range files {
+		path, err := write(ephem, i, file.target.relPath, file.payload)
+		clear(file.payload)
+		files[i].payload = nil
+		if err != nil {
+			return fmt.Errorf("materialize --file-env %s: %w", file.key, err)
+		}
+		opts.Env = append(opts.Env, file.key+"="+path)
+	}
+	if err := consumeNow(); err != nil {
+		return fmt.Errorf("failed to consume SEGEL_IDENTITY_FILE before launch: %w", err)
+	}
+	loaded.Identity = nil
+	code, startErr, waitErr := proc.Supervise(opts)
+	failed := a.cleanupRunDir(ephem)
+	switch {
+	case startErr != nil:
+		return &ExitError{Code: code, Err: startErr}
+	case waitErr != nil:
+		return waitErr
+	case code != 0:
+		return &ExitError{Code: code, Silent: true}
+	case failed:
+		return &ExitError{Code: ExitRuntime, Silent: true}
+	default:
+		return nil
+	}
+}
+
+func (a *App) cleanupRunDir(ephem *fsutil.EphemeralDir) bool {
+	anomalies, wipeErr := ephem.WipeAndClose()
+	for _, anomaly := range anomalies {
+		fmt.Fprintf(a.Stderr, "segel: warning: --file-env cleanup: %s\n", anomaly)
+	}
+	if wipeErr != nil {
+		fmt.Fprintf(a.Stderr, "segel: warning: --file-env cleanup failed: %v\n", wipeErr)
+	}
+	return wipeErr != nil || len(anomalies) != 0
 }
 
 func selectEnvEntries(entries []dotenv.Entry, requested map[string]struct{}, allowDangerous []string) ([]dotenv.Entry, error) {
@@ -386,8 +593,12 @@ func (a *App) decryptAndParseEnvEntries(repoRoot string, cfg *config.Config, tar
 	return a.decryptEnvEntries(repoRoot, cfg, targets, loaded, false)
 }
 
-// Existing run and export limits apply per file. Template also bounds the sum.
+// Ordinary run and export limits apply per file. Template and supervised run also bound the sum.
 func (a *App) decryptEnvEntries(repoRoot string, cfg *config.Config, targets []envTarget, loaded *crypto.LoadedIdentity, aggregate bool) ([]dotenv.Entry, error) {
+	return a.decryptInputs(repoRoot, cfg, targets, nil, loaded, aggregate)
+}
+
+func (a *App) decryptInputs(repoRoot string, cfg *config.Config, targets []envTarget, files []runFileTarget, loaded *crypto.LoadedIdentity, aggregate bool) ([]dotenv.Entry, error) {
 	remaining := int64(a.Globals.MaxSize)
 	// Cache env fingerprints per env.
 	fpCache := make(map[string][]string)
@@ -401,6 +612,10 @@ func (a *App) decryptEnvEntries(repoRoot string, cfg *config.Config, targets []e
 		}
 	}()
 
+	envCount := len(targets)
+	for _, file := range files {
+		targets = append(targets, file.target)
+	}
 	for _, t := range targets {
 		fps, ok := fpCache[t.envName]
 		if !ok {
@@ -456,9 +671,14 @@ func (a *App) decryptEnvEntries(repoRoot string, cfg *config.Config, targets []e
 		}{Name: t.relPath, Data: sf.Payload})
 	}
 
-	entries, err := dotenv.ParseMultiple(payloads)
+	entries, err := dotenv.ParseMultiple(payloads[:envCount])
 	if err != nil {
 		return nil, err
+	}
+	// Transfer ownership of binary payloads only after every input verifies.
+	for i := range files {
+		files[i].payload = payloads[envCount+i].Data
+		payloads[envCount+i].Data = nil
 	}
 	return entries, nil
 }

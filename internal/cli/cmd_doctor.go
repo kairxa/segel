@@ -39,6 +39,9 @@ func (a *App) cmdDoctor(args []string) error {
 	fmt.Fprintln(a.Stdout, "Working configuration and local permissions (no decryption)")
 	a.doctorIdentities(cfg, report)
 	report(doctorHook(root))
+	for _, dir := range fsutil.FindStaleRunDirs() {
+		report("WARN", fmt.Sprintf("Stale run directory %q may contain plaintext. Inspect and remove it manually.", dir))
+	}
 
 	// Configuration validation guarantees that two aliases never share a key.
 	names := envNames(cfg)

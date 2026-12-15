@@ -11,15 +11,20 @@ import (
 // CoreLimitState stores the process's original soft/hard RLIMIT_CORE values
 // so segel run can restore the soft limit immediately before execve.
 type CoreLimitState struct {
-	OrigCur uint64
-	Max     uint64
-	Saved   bool
+	OrigCur  uint64
+	Max      uint64
+	Saved    bool
+	Hardened bool
 }
 
 // HardenProcess lowers only the soft RLIMIT_CORE to 0 (preserving Max so
 // non-root processes can restore it before execve) and disables dumpability
 // via PR_SET_DUMPABLE=0 on Linux.
 func HardenProcess() (CoreLimitState, error) {
+	return hardenProcess(func() error { return unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0) })
+}
+
+func hardenProcess(disableDumping func() error) (CoreLimitState, error) {
 	var state CoreLimitState
 	var rlim unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_CORE, &rlim); err != nil {
@@ -36,9 +41,10 @@ func HardenProcess() (CoreLimitState, error) {
 			return state, fmt.Errorf("setrlimit RLIMIT_CORE=0: %w", err)
 		}
 	}
-	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+	if err := disableDumping(); err != nil {
 		return state, fmt.Errorf("prctl PR_SET_DUMPABLE=0: %w", err)
 	}
+	state.Hardened = true
 	return state, nil
 }
 
