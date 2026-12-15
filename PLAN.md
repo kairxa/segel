@@ -330,3 +330,26 @@ Prioritized after Round 1 Segel Council plan grill (Opus `7.3/10`, Neon `7.2/10`
 | Static `completion` | `bash`/`zsh`/`fish`, zero `__complete` / `compgen -W "$("`, `bash -n` check | `internal/cli/cmd_completion.go`, `v02_test.go` | Built & verified |
 | Multi-arch `scratch` OCI + release CI | `deploy/Dockerfile.scratch`, `.dockerignore`, 3-job least-privilege `release.yml`, push-by-digest -> sha256 + `docker run` smoke test -> `imagetools create` -> OCI attestation | `deploy/Dockerfile.scratch`, `.dockerignore`, `.github/workflows/release.yml`, `README.md` | Live on `v0.2.0` (`ghcr.io/kairxa/segel:v0.2.0` & `:latest`, public, attested) |
 | Dual-model Council sign-off (`>= 8.5/10`) | Written `>= 8.5/10` + `land now` from Opus 5.5 high + Neon high | Opus 5.5 high: `9.0 / 10` (`land now`, R2); Neon high: `9.6 / 10` (`land now`, R3) | Signed off |
+
+---
+
+## 7. v0.4.0 implementation and Council sign-offs
+
+Design v3.1 and implementation plan v2.1 preserve `SEGEL-V1`, the configuration schema and the pure-Go build. Five batches cover the release.
+
+| Batch | Scope |
+|---|---|
+| [1a](https://github.com/kairxa/segel/commit/e5ac730) | Reserve identity variables consistently and generate secrets in memory with guarded replacement. |
+| [1b](https://github.com/kairxa/segel/commit/40a0dc5) | Select split human identities using local trust bindings and revalidate mutations under lock. |
+| [2](https://github.com/kairxa/segel/commit/30f24c2) | Render trusted templates with bounded encoders, key selection and protected output paths. |
+| [3](https://github.com/kairxa/segel/commit/54dd1d7) | Supervise `run --file-env` with verified temporary storage, signal handling and file cleanup. |
+| 4 | Update CLI help, version, guides, demo and static completions. Extract GitHub release notes from the changelog. |
+
+| Council review | Neon 4 | Astra 6.3 | Opus 5.5 | Unanimous decision |
+|---|---|---|---|---|
+| Mode 2 plan | 9.3/10 | 9.3/10 | 8.7/10 | `ready to build` |
+| Mode 3 Batch 1a | 9.6/10 | 9.4/10 | 9.0/10 | `land now` |
+| Mode 3 Batch 1b | 9.8/10 | 9.3/10 | 8.5/10 | `land now` |
+| Mode 3 Batch 2 | 9.5/10 | 9.5/10 | 9.0/10 | `land now` |
+| Mode 3 Batch 3 | 9.0/10 | 9.5/10 | 9.0/10 | `land now` |
+| Mode 3 Batch 4 | 9.5/10 | 9.5/10 | 9.0/10 | `land now` |

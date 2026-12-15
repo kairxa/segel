@@ -2,9 +2,9 @@
 
 **Segel** is a single-binary, pure-Go (`CGO_ENABLED=0`) CLI for small, lean Unix/Linux teams (<10 developers) to store encrypted secret files safely in Git using **mandatory post-quantum hybrid encryption** (`ML-KEM-768 + X25519` via `filippo.io/age v1.4.0`), fail-closed Git/CI leak checks, and framework-agnostic runtime consumption.
 
-> Full architecture & threat model: [DESIGN.md](https://github.com/kairxa/segel/blob/v0.3.0/DESIGN.md) | Implementation plan: [PLAN.md](https://github.com/kairxa/segel/blob/v0.3.0/PLAN.md)
+> Full architecture & threat model: [DESIGN.md](https://github.com/kairxa/segel/blob/v0.4.0/DESIGN.md) | Implementation plan: [PLAN.md](https://github.com/kairxa/segel/blob/v0.4.0/PLAN.md)
 
-**[Try the public demo](https://github.com/kairxa/segel/tree/v0.3.0/examples)** with `./examples/demo.sh` from a source checkout. It checks a real encrypted sample, creates fresh keys for fictional data, and proves a test can receive a greeting without the API token.
+**[Try the public demo](https://github.com/kairxa/segel/tree/v0.4.0/examples)** with `./examples/demo.sh` from a source checkout. It checks a real encrypted sample, generates a secret, renders a greeting without the API token and verifies temporary file cleanup.
 
 ## What does Segel protect?
 
@@ -18,13 +18,19 @@ Imagine your tests need a database URL and your app also has a payment token. Bo
 | Someone leaves the team | Remove their recipient, finish pending rekeys and replace credentials they could read. They can still decrypt old commits with their old key. |
 | The only laptop with a key is lost | Add a separate recovery key and [test it](#test-recovery-before-you-need-it) while you still have access. |
 
-## What’s new in v0.3.0
+## What’s new in v0.4.0
 
-- [Separate production access](#separate-identities-for-dev-vs-prod-recommended) at initialization with `--prod-public-key`.
-- [Run `segel doctor`](#check-your-setup) to check local permissions, the Git hook, shared recipients and recovery configuration.
-- [Test your backup](#test-recovery-before-you-need-it) against a specific commit with `segel check --recovery`.
-- `segel run --inject KEY` selects sealed variables. Omitting the flag still loads all of them.
-- **Compatibility change** — `run` now rejects sealed entries named `SEGEL_KEY` or `SEGEL_IDENTITY_FILE` even when explicitly allowed in `.segel.toml`. Rename any such application variables before upgrading. These names are reserved for supplying Segel's own identity.
+- [Generate a value in memory](#generate-secrets-in-memory) with `segel set --generate`.
+- [Choose a local key by environment](#automatic-split-identity-selection) after a one-time trust prompt.
+- [Render a configuration](#render-config-templates) with `segel template` and an encoder for the target format.
+- [Give a command a temporary file](#mount-ephemeral-secret-files) with `segel run --file-env`.
+
+**Two upgrade notes** apply even if you keep using the same commands.
+
+- `segel export`, `set`, `template` and `run` (including `--file-env`) reject `SEGEL_KEY` and `SEGEL_IDENTITY_FILE` even if listed in `[run].allow_dangerous_env`. Use `segel get` in a private session to inspect old entries and `segel unset` to remove them. Choose other names for application variables.
+- When locating local config and identities, Segel rejects relative `XDG_CONFIG_HOME` paths and, when using the home directory, relative `HOME` paths.
+
+See the [changelog](https://github.com/kairxa/segel/blob/v0.4.0/CHANGELOG.md) for earlier releases.
 
 ## Features
 
@@ -33,10 +39,10 @@ Imagine your tests need a database URL and your app also has a payment token. Bo
 - **Context checks:** Segel compares the encrypted header with the expected repository, environment, path, file type, recipients and environment token. Review changes to `.segel.toml` alongside encrypted files. These checks depend on having a trusted configuration and cannot tell whether an entire checkout is current.
 - **Framework-agnostic consumption:**
   - `segel run -e dev -- <cmd> [args...]` — decrypts `.env` files to memory, strips `SEGEL_KEY`/`SEGEL_IDENTITY_FILE`, enforces an anti-RCE env-var denylist, restores `RLIMIT_CORE`, and replaces itself via `execve`.
-  - `segel export -e prod --format dotenv|shell|json [-o <path>]` — round-trip-safe quoting (prevents Docker Compose `$` interpolation bugs) and refuses writing to tracked/unignored Git paths.
+  - `segel export -e prod --format dotenv|shell|json [-o <path>]` — quotes values and warns about potential Docker Compose `$` interpolation and refuses writing to tracked/unignored Git paths.
   - `segel decrypt <file.segel> [-o <path>] [--mode 0600]` — verifies AEAD-to-EOF and inner context before releasing a single byte.
 - **Safe single-key updates, editing, diffing, and merging:**
-  - `segel set <KEY> [-e <env>] [--stdin [--raw]]` / `segel unset <KEY>` / `segel get <KEY>` — layout-preserving `.env` CRUD with hidden `/dev/tty` double-prompt (never accepts values as CLI args) and multi-line paste protection.
+  - `segel set <KEY> [-e <env>] [--stdin [--raw] | --generate <spec> [--overwrite]]` / `segel unset <KEY>` / `segel get <KEY>` — layout-preserving `.env` CRUD with hidden `/dev/tty` double-prompt (never accepts values as CLI args) and multi-line paste protection.
   - `segel edit <file.segel>` — private `0700` tmpfs directory, hardened `vim`/`nvim` flags (`-u NONE --noplugin -n -i NONE`, `nomodeline`, `BufReadPre` — blocking plugins/AI autocomplete), optimistic SHA-256 concurrency protection, and best-effort zero-overwrite cleanup.
   - `segel diff <file.segel> [rev1 [rev2]]` — keys-only by default (`--values` opt-in), verifies historical commits against `<rev>:.segel.toml`.
   - `segel merge <file.segel>` — explicit conflict resolver supporting `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and `REVERT_HEAD`.
@@ -55,7 +61,7 @@ Download from [GitHub Releases](https://github.com/kairxa/segel/releases) and ve
 
 ```sh
 # Example (Linux amd64):
-VERSION="v0.3.0"
+VERSION="v0.4.0"
 curl -fsSLO "https://github.com/kairxa/segel/releases/download/${VERSION}/segel_${VERSION}_linux_amd64.tar.gz"
 curl -fsSLO "https://github.com/kairxa/segel/releases/download/${VERSION}/SHA256SUMS"
 grep "segel_${VERSION}_linux_amd64.tar.gz" SHA256SUMS | sha256sum -c -
@@ -68,7 +74,7 @@ install -m 0755 segel ~/.local/bin/segel
 Copy the static binary straight into any multi-stage Dockerfile (pin a release tag or `@sha256:` digest):
 
 ```dockerfile
-COPY --from=ghcr.io/kairxa/segel:v0.3.0 /segel /usr/local/bin/segel
+COPY --from=ghcr.io/kairxa/segel:v0.4.0 /segel /usr/local/bin/segel
 ENTRYPOINT ["segel", "run", "-e", "prod", "--"]
 CMD ["./my-server"]
 ```
@@ -76,7 +82,7 @@ CMD ["./my-server"]
 ### Go install (Go 1.26+)
 
 ```sh
-go install github.com/kairxa/segel/cmd/segel@v0.3.0
+go install github.com/kairxa/segel/cmd/segel@v0.4.0
 ```
 
 ### Shell completion
@@ -129,6 +135,32 @@ segel diff .env.dev.segel
 segel export -e dev --format dotenv -o .env.local
 ```
 
+## Generate secrets in memory
+
+Use an existing sealed `kind=env` file. If the environment has several, add `--file .env.dev.segel` to select one. Segel uses the system random source and prints a confirmation without the value.
+
+```sh
+segel set SESSION_SECRET -e dev --generate default
+segel set DB_PASSWORD -e dev --generate alnum:32
+```
+
+| Spec | Random input | Stored value |
+|---|---|---|
+| `default` | 32 bytes | Same as `base64url:32` |
+| `hex:N` | 16–1024 bytes | `2 × N` lowercase hexadecimal characters |
+| `base64url:N` | 16–1024 bytes | URL-safe Base64 without padding |
+| `base64:N` | 16–1024 bytes | Standard Base64 with padding |
+| `alnum:N` | 22–1024 characters | Uniformly sampled ASCII letters and digits |
+| `uuid` | 122 random bits | Lowercase UUID v4, an identifier exception to the 128-bit minimum |
+
+Generation refuses to replace a key, even one with an empty value, unless you add `--overwrite`. Use it separately from `--stdin` and `--raw`.
+
+**Regenerating a value in Segel does not rotate a credential at its upstream service.** Coordinate the change with the service and its clients. If a trusted provisioning tool accepts the new value on stdin, pipe `segel get KEY -e env --raw` directly to it. For example, with your own provisioning script, `--raw` avoids adding a newline.
+
+```sh
+segel get DB_PASSWORD -e dev --raw | ./scripts/provision-dev-db --password-stdin
+```
+
 ## Check your setup
 
 ```sh
@@ -158,6 +190,76 @@ Segel still decrypts and checks every loaded file. Use `--file` to narrow the fi
 **Your shell's variables still pass through**, including unselected names. Segel strips its two identity variables. For selected names, an existing variable wins locally with a warning. Use `--strict` to stop on a collision (the CI default) or `--override` to use the sealed value instead.
 
 Anyone with a usable key can still decrypt the entire file. Use separate environments with different recipients when two people or services need different access.
+
+## Render config templates
+
+Start with a reviewed `app.json.tmpl`. The `json` encoder supplies its own quotes.
+
+```text
+{"database": {{ segel.DB_URL | json }}}
+```
+
+Choose exactly one destination. Use `-o` for an atomic file (default `0600`) or `--stdout` for a pipe. A terminal receives a warning and still shows plaintext. Use `-` as the input filename to read a template from stdin.
+
+```sh
+(
+  set -eu
+  tmp_base=${XDG_RUNTIME_DIR:-/dev/shm}
+  [ -d "$tmp_base" ] || tmp_base=${TMPDIR:-/tmp}
+  config_dir=$(mktemp -d "${tmp_base%/}/segel-config.XXXXXXXX")
+  trap 'rm -rf "$config_dir"' EXIT
+  segel template app.json.tmpl -e dev --inject DB_URL -o "$config_dir/app.json"
+  ./my-server --config "$config_dir/app.json"
+)
+segel template app.json.tmpl -e dev --inject DB_URL --stdout | ./my-server --config -
+```
+
+Repeat `--inject KEY` to allow only specific names. An unavailable or unselected placeholder fails the render before output. Without an allowlist, the template can request any key in the loaded environment files. Repeat `--file` to narrow those inputs. With `-o`, `--mode` sets octal permissions and `--force` overrides only the tracked or unignored Git path check. You own cleanup of rendered files.
+
+A bare `{{ segel.KEY }}` inserts text verbatim but rejects control characters (C0, DEL, C1) and Unicode line and paragraph separators. Write `{{! segel.KEY }}` to emit the literal `{{ segel.KEY }}`. Choose an explicit encoder for the destination.
+
+| Encoder | Output of `{{ segel.KEY \| encoder }}` |
+|---|---|
+| `raw` | Verbatim value, including newlines and controls |
+| `json` | Quoted JSON string |
+| `yaml` | Double-quoted YAML scalar |
+| `toml` | Quoted TOML basic string |
+| `url` | Percent-encoded URL component, leaving only RFC 3986 unreserved bytes |
+| `shell` | Single-quoted POSIX shell word |
+| `dotenv` | Quoted dotenv value, without a key or equals sign |
+| `base64` | Standard padded Base64 |
+
+**Trust the template and review the next parser.** Segel substitutes once. A second template engine can interpret delimiters inside a value as instructions, even in valid JSON. Avoid a second rendering pass. Docker Compose can interpolate `$` in double-quoted dotenv values. If a value contains `'` or `\r` alongside `$`, the `dotenv` encoder warns about that risk. Prefer passing the value directly with `run --inject` when possible.
+
+## Mount ephemeral secret files
+
+If an application expects a certificate path, seal the source once and give the child a path in `APP_CERT`. The application should read that file while it runs.
+
+```sh
+segel seal cert.pem -e dev --kind file --rm
+segel run --file-env APP_CERT=cert.pem.segel -- ./my-server
+segel run -e dev --no-env --file-env APP_CERT=cert.pem.segel -- ./my-server
+segel run -e dev --inject DB_URL --file-env APP_CERT=cert.pem.segel -- ./my-server
+```
+
+The first two runs load **only the file**. Without `-e`, `--file` or `--inject`, file-only mode is implicit even when `SEGEL_ENV` is set. With `-e`, add `--no-env` to skip sealed environment variables. It cannot be combined with `--file` or `--inject`. The third run adds just `DB_URL` alongside the path. Ordinary inherited variables still pass through.
+
+Repeat `--file-env VAR=path.segel` for more files in the same environment. A path variable cannot collide with any loaded sealed key. An inherited variable of that name stops the run even locally unless you explicitly use `--override`.
+
+- Segel creates a private `0700` directory and read-only `0400` files. Use a different workflow for tools that rewrite their inputs. The file owner can still copy or change them. Review executable configuration such as `KUBECONFIG` and `AWS_CONFIG_FILE` as carefully as code.
+- Linux verifies tmpfs or ramfs. Other storage triggers a warning and, in CI, requires `--allow-disk-temp`. This includes macOS, where temporary files typically live on APFS. Enable FileVault or equivalent disk encryption. Overwriting on copy-on-write storage is best effort.
+- Segel supervises the direct child, which inherits `RLIMIT_CORE=0`. Keep it in the foreground. Segel wipes and removes the files when the child exits. A signal-killed child returns `128 + signal number` (for example, `143` for `SIGTERM`). If the supervisor itself receives `SIGKILL`, inspect stale directories reported by `segel doctor` and remove them manually.
+
+### Docker and PID 1
+
+For `--file-env`, Segel refuses to supervise as PID 1. Use `docker run --init` or put `tini --` before Segel in the entrypoint. This example assumes your application image contains Segel, the application, `.segel.toml` and a `prod`-sealed certificate in its working directory. For unattended containers, mount a dedicated unwrapped workload identity (for example, generated with `segel keygen --ci` and enrolled with `--role ci --env prod`) rather than a passphrase-protected human key, which requires `/dev/tty` (such as `docker run -it`). Keep the key `0600` and owned by the container user (or root when running as root).
+
+```sh
+docker run --rm --init --entrypoint segel \
+  -v /etc/segel/app-prod.key:/run/secrets/segel.key:ro \
+  -e SEGEL_IDENTITY_FILE=/run/secrets/segel.key my-app \
+  run --file-env APP_CERT=cert.pem.segel -- ./my-server
+```
 
 ## Team Onboarding & Offboarding
 
@@ -220,6 +322,27 @@ segel recipient list
 
 Use `segel -i ~/.config/segel/prod.key seal .env.prod -e prod --rm` for the first production file. If the old key could read production secrets, replace those credentials at their source too.
 
+### Automatic split-identity selection
+
+After the split setup, keep `~/.config/segel/<env>.key` and its matching `<env>.pub` together on the appropriate machine. If set, `$XDG_CONFIG_HOME/segel` replaces `~/.config/segel`. For a single local environment such as `prod`, try the following from a trusted checkout.
+
+```sh
+segel status
+segel doctor
+segel check --all --decrypt -e prod
+```
+
+`status` shows a **configured recipient match** for a candidate. `doctor` checks split-key permissions without unlocking the key. Neither approves it. The first operation that needs the split key asks on `/dev/tty`. Compare the repository path, `repo_id`, environment, key filename and fingerprint before approving. `--yes` never bypasses this prompt. A protected key still asks for its passphrase on each use.
+
+Explicit `-i`, `SEGEL_IDENTITY_FILE` and `SEGEL_KEY` take precedence, in that order. An existing `identity.key` wins if its sidecar is absent or matches any recipient. Otherwise only a matching `human` recipient (`RoleHuman`) qualifies for automatic selection. CI and `check --recovery` skip split-key selection. Supply the appropriate identity explicitly there.
+
+Approvals live in `~/.config/segel/trusted-bindings.json` (`0600`), alongside the keys. With no Segel commands running, inspect the JSON array and remove obsolete objects with a trusted local editor. Keep valid JSON and mode `0600`. Use `[]` to forget all approvals. The next use requires approval again. Prune entries before reusing a checkout path because another repository can copy the public `repo_id` and recipient data.
+
+```sh
+bindings="${XDG_CONFIG_HOME:-$HOME/.config}/segel/trusted-bindings.json"
+cat "$bindings"
+```
+
 ## Test recovery before you need it
 
 1. On a trusted recovery machine, run `segel keygen --passphrase -o /secure/recovery.key`. Keep the private file offline. Store its passphrase separately. Use distinct backups for production and development.
@@ -244,7 +367,7 @@ A regular `check --all --decrypt -e prod` can use any authorized key, including 
 
 ## Where to Run `segel run` (Local, CI, Docker & VPS)
 
-`segel run` replaces itself via `execve` with your command after decrypting secrets into memory, and strips `SEGEL_KEY`/`SEGEL_IDENTITY_FILE` from the child environment. Give each workload a key scoped to its environment.
+Ordinary `segel run` replaces itself via `execve`. With `--file-env`, Segel stays to supervise and clean up. Both modes strip `SEGEL_KEY` and `SEGEL_IDENTITY_FILE` from the child environment. Give each workload a key scoped to its environment.
 
 | Where | Key delivery | Example |
 |---|---|---|
@@ -258,22 +381,24 @@ Use `--consume-identity` only with a disposable `SEGEL_IDENTITY_FILE`. Segel att
 
 ## Using Segel with Coding Agents
 
-Segel encrypts secrets at rest. Commands launched with `segel run` receive plaintext values in their process environment; Segel does not isolate those values from the command it runs.
+Segel encrypts secrets at rest. Commands launched with `segel run` can read the plaintext variables and temporary files they receive.
 
 - For untrusted code or agents, use a workspace without real credentials or access to private keys. Prefer synthetic data and keyless checks such as `segel check --staged` or `segel check --all`.
 - Use real secrets only with trusted, reviewed commands. Commands and their dependencies can print, store or forward any values they receive. An agent with access to a usable identity can invoke Segel itself. Keep production keys outside that workspace.
-- For trusted reviews, `segel diff` and `segel env check-keys` can show names without values. Avoid `diff --values`, `diff --text`, `get`, `decrypt` and `export` in shared logs.
+- For trusted reviews, `segel diff` and `segel env check-keys` can show names without values. Avoid `diff --values`, `diff --text`, `get`, `decrypt`, `template --stdout` and `export` in shared logs.
 
 ## GitLab CI/CD Example
 
 1. Create a Protected + Masked + Hidden CI variable `SEGEL_KEY` (Type: Variable) or a Protected File variable `SEGEL_IDENTITY_FILE` scoped to your environment (`prod`).
 2. Protect the default branch. Keep merge request jobs keyless and reserve the production identity for a trusted deployment job. Review changes to CI, deployment scripts, recipients and encrypted files together. [GitLab's variable security guidance](https://docs.gitlab.com/ci/variables/#cicd-variable-security) explains the limits of masking.
 
+The deploy example assumes a reviewed `app.json.tmpl` using `DB_URL` and a `kind=file` certificate in `prod`. The script receives the JSON path as its argument and the certificate path in `APP_CERT`. Use a Linux runner with tmpfs. The shell trap cleans up the rendered JSON independently of Segel's certificate cleanup. Configure runner cleanup too, in case the job is killed.
+
 ```yaml
 variables:
-  SEGEL_VERSION: "v0.3.0"
-  # Copy exact hash from https://github.com/kairxa/segel/releases/download/v0.3.0/SHA256SUMS
-  SEGEL_SHA256: "<sha256-of-segel_v0.3.0_linux_amd64>"
+  SEGEL_VERSION: "v0.4.0"
+  # Copy exact hash from https://github.com/kairxa/segel/releases/download/v0.4.0/SHA256SUMS
+  SEGEL_SHA256: "<sha256-of-segel_v0.4.0_linux_amd64>"
 
 .install-segel: &install-segel
   - curl -fsSL -o /usr/local/bin/segel "https://github.com/kairxa/segel/releases/download/${SEGEL_VERSION}/segel_${SEGEL_VERSION}_linux_amd64"
@@ -308,9 +433,14 @@ deploy-prod:
     - *install-segel
     - segel check --all --decrypt -e prod
     - segel env check-keys -e prod
-    # With a disposable File variable, replace the final line with
-    # - segel run -e prod --consume-identity -- ./scripts/deploy.sh
-    - segel run -e prod -- ./scripts/deploy.sh
+    - |
+      set -eu
+      config_dir=$(mktemp -d "${XDG_RUNTIME_DIR:-/dev/shm}/segel-deploy.XXXXXXXX")
+      trap 'rm -rf "$config_dir"' EXIT
+      segel template app.json.tmpl -e prod --inject DB_URL -o "$config_dir/app.json"
+      # With a disposable File variable, add --consume-identity before --.
+      segel run -e prod --no-env --file-env APP_CERT=cert.pem.segel \
+        -- ./scripts/deploy.sh "$config_dir/app.json"
 ```
 
 ## License

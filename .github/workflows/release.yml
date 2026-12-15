@@ -105,9 +105,28 @@ jobs:
           if [[ "${TAG}" == *-* ]]; then
             EXTRA_FLAGS+=(--prerelease)
           fi
+          if [[ -f CHANGELOG.md ]]; then
+            awk '
+              BEGIN {
+                tag = ENVIRON["TAG"]
+                ver = tag
+                sub(/^v/, "", ver)
+              }
+              found && /^## / { exit }
+              index($0, "## [" tag "]") == 1 || index($0, "## [" ver "]") == 1 {
+                found = 1
+                next
+              }
+              found && (started || /[^[:space:]]/) { started = 1; print }
+            ' CHANGELOG.md > "${RUNNER_TEMP}/release-notes.md"
+          fi
+          if [[ -f CHANGELOG.md && -s "${RUNNER_TEMP}/release-notes.md" ]]; then
+            EXTRA_FLAGS+=(--notes-file "${RUNNER_TEMP}/release-notes.md")
+          else
+            EXTRA_FLAGS+=(--generate-notes)
+          fi
           gh release create "${TAG}" dist/* \
             --title "segel ${TAG}" \
-            --generate-notes \
             "${EXTRA_FLAGS[@]}"
 
   image:

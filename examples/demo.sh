@@ -49,6 +49,48 @@ segel -i ../demo.key run -e dev --inject DEMO_GREETING -- sh -ec '
     printf "%s\n" "$DEMO_GREETING"
 '
 
-echo '4. Verify the new commit with the backup key'
-segel -i ../backup.key check --recovery -e dev
+echo '4. Generate a 16-byte secret without printing it'
+segel -i ../demo.key set DEMO_GENERATED -e dev --generate hex:16
+segel -i ../demo.key run -e dev --inject DEMO_GENERATED -- sh -ec '
+    test "${#DEMO_GENERATED}" -eq 32
+'
+
+echo '5. Render only the greeting outside the repository'
+printf '%s\n' '{"greeting": {{ segel.DEMO_GREETING | json }}}' > ../app.json.tmpl
+segel -i ../demo.key template ../app.json.tmpl -e dev --inject DEMO_GREETING -o ../app.json
+printf '%s\n' '{"greeting": "Hello from Segel!"}' | cmp - ../app.json
+if printf '%s\n' '{{ segel.DEMO_API_TOKEN }}' |
+    segel -i ../demo.key template - -e dev --inject DEMO_GREETING --stdout > ../blocked 2>/dev/null; then
+    echo 'Unexpected access to the token' >&2
+    exit 1
+fi
+test ! -s ../blocked
+
+echo '6. Read a temporary certificate and check cleanup'
+printf '%s\n' 'fictional-demo-certificate' > demo-cert.pem
+segel -i ../demo.key seal demo-cert.pem -e dev --kind file --rm
+segel -i ../demo.key run --file-env DEMO_CERT=demo-cert.pem.segel -- sh -ec '
+    test -z "${DEMO_API_TOKEN+x}${DEMO_GREETING+x}${DEMO_GENERATED+x}"
+    printf "%s\n" "fictional-demo-certificate" | cmp - "$DEMO_CERT"
+    printf "%s\n" "$DEMO_CERT" > ../cert-path
+'
+IFS= read -r cert < ../cert-path
+test -n "$cert"
+test ! -e "$cert"
+test ! -e "${cert%/*}"
+
+echo '7. Verify the committed environment and certificate with the backup key'
+segel -i ../demo.key env sync-example -e dev
+git add .segel.toml .env.dev.segel .env.example demo-cert.pem.segel
+segel check --staged
+git commit -qm 'Add generated value and fictional certificate'
+receipt=$(segel -i ../backup.key check --recovery -e dev)
+printf '%s\n' "$receipt"
+case "$receipt" in
+    *"(2 sealed files)"*) ;;
+    *)
+        echo 'expected recovery receipt covering 2 sealed files' >&2
+        exit 1
+        ;;
+esac
 DEMO

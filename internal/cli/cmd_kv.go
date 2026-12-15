@@ -83,7 +83,7 @@ func (a *App) cmdSet(args []string) error {
 	}
 	rawKeyArg := fs.Arg(0)
 	if strings.ContainsRune(rawKeyArg, '=') {
-		return usageErr("refusing KEY=VALUE on command line (leaks secret to shell history and ps aux); pass only <KEY> and provide the value via hidden TTY prompt or --stdin")
+		return usageErr("refusing KEY=VALUE on command line (leaks secret to shell history and ps aux); pass only <KEY> and use the hidden TTY prompt, --stdin, or --generate <spec>")
 	}
 	key := rawKeyArg
 	if !dotenv.ValidKey(key) {

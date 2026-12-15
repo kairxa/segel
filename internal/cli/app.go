@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the semantic version string (overrideable via -ldflags).
-var Version = "0.3.0"
+var Version = "0.4.0"
 
 // Exit codes (stable contract).
 const (
@@ -645,12 +645,12 @@ Team & Rotation:
 Secrets & Consumption:
   seal        Encrypt a secret file into a tracked .segel file
   edit        Decrypt to tmpfs, edit with hardened editor, and re-seal
-  set         Set a single key in a sealed kind=env file (hidden TTY or --stdin)
+  set         Set one sealed key via hidden TTY, --stdin, or --generate <spec>
   unset       Remove a single key from a sealed kind=env file
   get         Print a single key value from a sealed kind=env file
   rm          Remove a managed .segel file from .segel.toml and disk
   mv          Move a managed .segel file and re-bind its header path
-  run         Run with sealed variables (repeat --inject KEY to select)
+  run         Run with sealed variables (--inject KEY) or files (--file-env VAR=path.segel)
   template    Render a template with sealed variables to -o or --stdout
   export      Export decrypted env secrets (dotenv, shell, or json)
   decrypt     Decrypt a .segel file to stdout or a gitignored file
@@ -665,7 +665,7 @@ Verification & Shell:
 Global Flags:
   -i, --identity <path>   Path to hybrid PQ identity file
       --max-size <size>   Maximum plaintext payload size (default 16MiB)
-  -y, --yes               Skip interactive confirmations
+  -y, --yes               Skip ordinary confirmations (never split-key trust approval)
       --strict-perms      Refuse group/world-readable identity files even in CI
 `
 }
