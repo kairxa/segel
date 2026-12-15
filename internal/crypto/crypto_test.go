@@ -673,6 +673,51 @@ func TestEmergencyEscapeHatchBinaryAndScrypt(t *testing.T) {
 	}
 }
 
+func TestLoadedIdentityRecordsOpenedFile(t *testing.T) {
+	id, err := GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []IdentitySource{SourceFlag, SourceAuto} {
+		t.Run(string(source), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "prod.key")
+			if err := SaveIdentity(path, id, "pass", 12, false); err != nil {
+				t.Fatal(err)
+			}
+			var original unix.Stat_t
+			if err := unix.Stat(path, &original); err != nil {
+				t.Fatal(err)
+			}
+			opts := ResolveOptions{PassphraseFunc: func(string) ([]byte, error) {
+				// Change the pathname while the loader holds the original file open.
+				if err := os.Rename(path, path+".old"); err != nil {
+					return nil, err
+				}
+				return []byte("pass"), os.WriteFile(path, nil, 0600)
+			}}
+			var loaded *LoadedIdentity
+			var err error
+			if source == SourceFlag {
+				loaded, err = LoadIdentityFromFile(path, source, opts)
+			} else {
+				d, openErr := os.Open(dir)
+				if openErr != nil {
+					t.Fatal(openErr)
+				}
+				defer d.Close()
+				loaded, err = LoadIdentityAt(int(d.Fd()), "prod.key", path, source, id.Recipient(), opts)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !loaded.HasStat || loaded.Dev != uint64(original.Dev) || loaded.Ino != uint64(original.Ino) {
+				t.Fatal("identity did not retain the opened file's device and inode")
+			}
+		})
+	}
+}
+
 func TestIdentityHardeningAndDevFD(t *testing.T) {
 	id, err := GenerateIdentity()
 	if err != nil {
@@ -859,7 +904,7 @@ func TestIdentityHardeningAndDevFD(t *testing.T) {
 	fdPath := fmt.Sprintf("/dev/fd/%d", pr.Fd())
 	loadedFD, err := LoadIdentityFromFile(fdPath, SourceFlag, ResolveOptions{})
 	_ = pr.Close()
-	if err != nil || !loadedFD.IsDevFD || loadedFD.Identity.String() != id.String() {
+	if err != nil || !loadedFD.IsDevFD || loadedFD.HasStat || loadedFD.Identity.String() != id.String() {
 		t.Fatalf("expected /dev/fd/N pipe load under HardenProcess to succeed: %+v, err=%v", loadedFD, err)
 	}
 

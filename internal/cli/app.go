@@ -278,6 +278,8 @@ func Run(args []string, origCore proc.CoreLimitState, stdin io.Reader, stdout, s
 		return app.cmdMerge(subArgs)
 	case "run":
 		return app.cmdRun(subArgs)
+	case "template":
+		return app.cmdTemplate(subArgs)
 	case "export":
 		return app.cmdExport(subArgs)
 	case "check":
@@ -646,6 +648,7 @@ Secrets & Consumption:
   rm          Remove a managed .segel file from .segel.toml and disk
   mv          Move a managed .segel file and re-bind its header path
   run         Run with sealed variables (repeat --inject KEY to select)
+  template    Render a template with sealed variables to -o or --stdout
   export      Export decrypted env secrets (dotenv, shell, or json)
   decrypt     Decrypt a .segel file to stdout or a gitignored file
   diff        Diff a .segel file across Git revisions (keys-only by default)

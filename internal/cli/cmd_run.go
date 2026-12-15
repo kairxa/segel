@@ -95,26 +95,9 @@ func (a *App) cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := dotenv.ValidateKeysForConsumption(entries, cfg.Run.AllowDangerousEnv); err != nil {
-		if requested != nil {
-			return fmt.Errorf("--inject checks all loaded keys before selection: %w", err)
-		}
+	entries, err = selectEnvEntries(entries, requested, cfg.Run.AllowDangerousEnv)
+	if err != nil {
 		return err
-	}
-	// ParseMultiple guarantees unique keys. Match against sealed inputs only,
-	// before inherited variables can satisfy or shadow a requested name.
-	if requested != nil {
-		selected := make([]dotenv.Entry, 0, len(requested))
-		for _, e := range entries {
-			if _, ok := requested[e.Key]; ok {
-				selected = append(selected, e)
-				delete(requested, e.Key)
-			}
-		}
-		if len(requested) != 0 {
-			return fmt.Errorf("--inject keys missing from sealed inputs: %s", strings.Join(slices.Sorted(maps.Keys(requested)), ", "))
-		}
-		entries = selected
 	}
 
 	// Build clean child environment: clone os.Environ(), strip SEGEL_KEY & SEGEL_IDENTITY_FILE!
@@ -194,6 +177,32 @@ func (a *App) cmdRun(args []string) error {
 		return &ExitError{Code: code, Err: err}
 	}
 	return nil
+}
+
+func selectEnvEntries(entries []dotenv.Entry, requested map[string]struct{}, allowDangerous []string) ([]dotenv.Entry, error) {
+	if err := dotenv.ValidateKeysForConsumption(entries, allowDangerous); err != nil {
+		if requested != nil {
+			return nil, fmt.Errorf("--inject checks all loaded keys before selection: %w", err)
+		}
+		return nil, err
+	}
+	// ParseMultiple guarantees unique keys. Match against sealed inputs only,
+	// before inherited variables can satisfy or shadow a requested name.
+	if requested != nil {
+		selected := make([]dotenv.Entry, 0, len(requested))
+		for _, e := range entries {
+			if _, ok := requested[e.Key]; ok {
+				selected = append(selected, e)
+				delete(requested, e.Key)
+			}
+		}
+		if len(requested) != 0 {
+			return nil, fmt.Errorf("--inject keys missing from sealed inputs: %s", strings.Join(slices.Sorted(maps.Keys(requested)), ", "))
+		}
+		entries = selected
+	}
+
+	return entries, nil
 }
 
 func parseInjectKeys(names []string) (map[string]struct{}, error) {
@@ -374,6 +383,12 @@ func (a *App) loadEnvTargets(repoRoot string, cfg *config.Config, envFlag string
 }
 
 func (a *App) decryptAndParseEnvEntries(repoRoot string, cfg *config.Config, targets []envTarget, loaded *crypto.LoadedIdentity) ([]dotenv.Entry, error) {
+	return a.decryptEnvEntries(repoRoot, cfg, targets, loaded, false)
+}
+
+// Existing run and export limits apply per file. Template also bounds the sum.
+func (a *App) decryptEnvEntries(repoRoot string, cfg *config.Config, targets []envTarget, loaded *crypto.LoadedIdentity, aggregate bool) ([]dotenv.Entry, error) {
+	remaining := int64(a.Globals.MaxSize)
 	// Cache env fingerprints per env.
 	fpCache := make(map[string][]string)
 	var payloads []struct {
@@ -400,10 +415,23 @@ func (a *App) decryptAndParseEnvEntries(repoRoot string, cfg *config.Config, tar
 		if rerr != nil {
 			return nil, rerr
 		}
-		sf, oerr := crypto.Open(inFile, loaded.Identity, int64(a.Globals.MaxSize))
+		// Open treats zero as the default limit. Explicitly check a one-byte
+		// payload against an exhausted budget below.
+		limit := remaining
+		if aggregate {
+			limit = max(remaining, 1)
+		}
+		sf, oerr := crypto.Open(inFile, loaded.Identity, limit)
 		_ = inFile.Close()
 		if oerr != nil {
 			return nil, cryptoErr(fmt.Errorf("decrypt %s: %w", t.relPath, oerr))
+		}
+		if aggregate {
+			if int64(len(sf.Payload)) > remaining {
+				clear(sf.Payload)
+				return nil, cryptoErr(crypto.ErrPayloadTooLarge)
+			}
+			remaining -= int64(len(sf.Payload))
 		}
 		expected := crypto.ExpectedContext{
 			RepoID:          cfg.RepoID,

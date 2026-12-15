@@ -189,3 +189,56 @@ func StagePath(repoRoot, relPath string) error {
 	_, err := runGit(repoRoot, "add", "--", relPath)
 	return err
 }
+
+// GitDir returns the canonical per-worktree Git directory. Without a Git
+// executable, only a tree with no .git entry at any level is treated as non-Git.
+func GitDir(repoRoot string) (string, error) {
+	out, err := newGitCmd(repoRoot, "rev-parse", "--git-dir").Output()
+	if errors.Is(err, exec.ErrNotFound) {
+		cur, resolveErr := filepath.EvalSymlinks(repoRoot)
+		if resolveErr != nil {
+			return "", resolveErr
+		}
+		cur, resolveErr = filepath.Abs(cur)
+		if resolveErr != nil {
+			return "", resolveErr
+		}
+		for {
+			if _, statErr := os.Lstat(filepath.Join(cur, ".git")); !errors.Is(statErr, os.ErrNotExist) {
+				return "", err
+			}
+			if cur == filepath.Dir(cur) {
+				return "", ErrNotGitRepo
+			}
+			cur = filepath.Dir(cur)
+		}
+	}
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 128 {
+			msg := string(exit.Stderr)
+			if strings.HasPrefix(msg, "fatal: not a git repository (or any of the parent directories): .git") ||
+				strings.HasPrefix(msg, "fatal: not a git repository (or any parent up to mount point ") {
+				// An incomplete .git directory can trigger the same message.
+				// Never treat damaged metadata as an unversioned checkout.
+				if _, statErr := os.Lstat(filepath.Join(repoRoot, ".git")); errors.Is(statErr, os.ErrNotExist) {
+					return "", ErrNotGitRepo
+				}
+			}
+			return "", fmt.Errorf("git rev-parse --git-dir: %w (%s)", err, strings.TrimSpace(msg))
+		}
+		return "", err
+	}
+	p := strings.TrimSuffix(string(out), "\n")
+	if p == "" {
+		return "", errors.New("empty git directory")
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(repoRoot, p)
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}

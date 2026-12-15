@@ -67,6 +67,9 @@ type LoadedIdentity struct {
 	Path      string // non-empty for file-backed identities
 	IsDevFD   bool
 	Encrypted bool
+	// Device and inode of the opened regular file, even if Path is later replaced.
+	HasStat  bool
+	Dev, Ino uint64
 }
 
 // ResolveOptions controls identity discovery and passphrase prompting.
@@ -389,7 +392,18 @@ func LoadIdentityFromFile(path string, src IdentitySource, opts ResolveOptions) 
 			return nil, fmt.Errorf("open fd identity %q: %w", path, err)
 		}
 		defer f.Close()
-		return decodeIdentity(f, path, src, true, opts)
+		var st unix.Stat_t
+		hasRegStat := unix.Fstat(int(f.Fd()), &st) == nil && (st.Mode&unix.S_IFMT) == unix.S_IFREG
+		loaded, err := decodeIdentity(f, path, src, true, opts)
+		if err != nil {
+			return nil, err
+		}
+		if hasRegStat {
+			loaded.HasStat = true
+			loaded.Dev = uint64(st.Dev)
+			loaded.Ino = st.Ino
+		}
+		return loaded, nil
 	}
 	loaded, err := loadRegularIdentity(unix.AT_FDCWD, path, path, src, opts)
 	if err != nil {
@@ -438,7 +452,13 @@ func loadRegularIdentity(dirfd int, name, path string, src IdentitySource, opts 
 	if err := checkIdentityMeta(&st, path, opts); err != nil {
 		return nil, err
 	}
-	return decodeIdentity(f, path, src, false, opts)
+	loaded, err := decodeIdentity(f, path, src, false, opts)
+	if err != nil {
+		return nil, err
+	}
+	loaded.HasStat = true
+	loaded.Dev, loaded.Ino = uint64(st.Dev), uint64(st.Ino)
+	return loaded, nil
 }
 
 func decodeIdentity(f *os.File, path string, src IdentitySource, isFD bool, opts ResolveOptions) (*LoadedIdentity, error) {
