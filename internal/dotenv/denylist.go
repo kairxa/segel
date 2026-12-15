@@ -182,3 +182,19 @@ func ValidateKeysSafe(entries []Entry, allowlist []string) error {
 	}
 	return nil
 }
+
+// IsReservedIdentityKey reports whether key controls Segel's own identity.
+func IsReservedIdentityKey(key string) bool {
+	return key == "SEGEL_KEY" || key == "SEGEL_IDENTITY_FILE"
+}
+
+// ValidateKeysForConsumption rejects identity keys even when allowlisted,
+// then applies the ordinary dangerous-variable policy.
+func ValidateKeysForConsumption(entries []Entry, allowlist []string) error {
+	for _, e := range entries {
+		if IsReservedIdentityKey(e.Key) {
+			return fmt.Errorf("refusing dangerous environment variable %q (reserved Segel identity variable)", e.Key)
+		}
+	}
+	return ValidateKeysSafe(entries, allowlist)
+}

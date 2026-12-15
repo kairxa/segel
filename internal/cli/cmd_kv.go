@@ -17,14 +17,42 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type generateFlagValue struct {
+	set bool
+	raw string
+}
+
+func (*generateFlagValue) Type() string   { return "spec" }
+func (*generateFlagValue) String() string { return "" } // Never expose raw input in flag help.
+
+func (v *generateFlagValue) Set(raw string) error {
+	if v.set {
+		return errors.New("--generate may only be specified once")
+	}
+	if raw == "" {
+		return errors.New("--generate requires a non-empty spec")
+	}
+	v.set, v.raw = true, raw
+	return nil
+}
+
+const setUsage = "segel set <KEY> [-e <env>] [--file <path.segel>] [--stdin [--raw] | --generate <spec> [--overwrite]]"
+
 func (a *App) cmdSet(args []string) error {
 	fs := a.newFlagSet("set")
 	var envFlag, fileFlag string
-	var fromStdin, rawMode bool
+	var fromStdin, rawMode, overwrite bool
+	var generate generateFlagValue
 	fs.StringVarP(&envFlag, "env", "e", "", "target environment")
 	fs.StringVar(&fileFlag, "file", "", "target sealed kind=env file (required when env has >1 .env files)")
 	fs.BoolVar(&fromStdin, "stdin", false, "read secret value from stdin (required for multiline, large, or non-interactive input)")
 	fs.BoolVar(&rawMode, "raw", false, "with --stdin, preserve exact bytes without stripping a trailing newline")
+	fs.Var(&generate, "generate", "generate a secret without printing it: default (base64url:32), hex:N, base64url:N, base64:N (16..1024 bytes), alnum:N (22..1024 characters), or uuid (v4 identifier, 122 random bits)")
+	fs.BoolVar(&overwrite, "overwrite", false, "with --generate, replace an existing key, including an empty one")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: %s\n\nOmit --stdin and --generate for a hidden prompt. Never pass secret values as arguments.\n\n", setUsage)
+		fs.PrintDefaults()
+	}
 	if help, err := parseFlags(fs, args); err != nil {
 		// Never return raw pflag error text (it echoes unknown shorthand flags like
 		// `-sk_live_...` or `--stdin=<secret>`, leaking a secret starting with '-').
@@ -32,13 +60,26 @@ func (a *App) cmdSet(args []string) error {
 	} else if help {
 		return nil
 	}
+	var genSpec crypto.GenerateSpec
+	if generate.set {
+		if fs.Changed("stdin") || fs.Changed("raw") {
+			return usageErr("--generate cannot be used with --stdin or --raw")
+		}
+		var err error
+		genSpec, err = crypto.ParseGenerateSpec(generate.raw)
+		if err != nil {
+			return usageErr("%v", err)
+		}
+	} else if fs.Changed("overwrite") {
+		return usageErr("--overwrite is only valid with --generate")
+	}
 	if rawMode && !fromStdin {
 		return usageErr("--raw is only valid with --stdin")
 	}
 
 	// Reject missing args, extra positional args, or KEY=VALUE WITHOUT ever echoing the rejected arg!
 	if fs.NArg() != 1 {
-		return usageErr("usage: segel set <KEY> [-e <env>] [--file <path.segel>] [--stdin [--raw]] (never pass secret values as CLI arguments)")
+		return usageErr("usage: %s (never pass secret values as CLI arguments)", setUsage)
 	}
 	rawKeyArg := fs.Arg(0)
 	if strings.ContainsRune(rawKeyArg, '=') {
@@ -60,8 +101,9 @@ func (a *App) cmdSet(args []string) error {
 		return err
 	}
 	// Fast-fail dangerous key check before prompting!
-	if dotenv.IsDangerousKey(key, cfg.Run.AllowDangerousEnv) {
-		return fmt.Errorf("refusing dangerous environment variable %q (add %q to [run].allow_dangerous_env in .segel.toml if intentional)", key, key)
+	setKeys := []dotenv.Entry{{Key: key}}
+	if err := dotenv.ValidateKeysForConsumption(setKeys, cfg.Run.AllowDangerousEnv); err != nil {
+		return err
 	}
 
 	envName, targetRel, implicitSrc, err := a.resolveWriteEnvAndFile(repoRoot, cfg, envFlag, fileFlag, true)
@@ -84,46 +126,39 @@ func (a *App) cmdSet(args []string) error {
 	if err != nil {
 		return err
 	}
-	_, preSF, err := hashAndOpenRootFile(repoRoot, targetRel, loaded.Identity, int64(a.Globals.MaxSize))
-	if err != nil {
-		return mapErr(fmt.Errorf("pre-flight decrypt %s: %w", targetRel, err))
-	}
-	clear(preSF.Payload)
-	preDiff, err := crypto.VerifyContext(&preSF.Header, crypto.ExpectedContext{
+	expected := crypto.ExpectedContext{
 		RepoID:  cfg.RepoID,
 		Env:     envName,
 		Path:    targetRel,
 		Kind:    crypto.KindEnv,
 		TokenID: cfg.Environments[envName].TokenID,
 		Rcpt:    preFPs,
-	})
-	if err != nil {
-		return cryptoErr(err)
 	}
-	if len(preDiff.Removed) > 0 {
-		return fmt.Errorf("environment %q has pending recipient removal(s) on %s; run `segel rekey -e %s` first so env_token is rotated before setting keys", envName, targetRel, envName)
+	if err := a.preflightSet(repoRoot, expected, loaded, key, generate.set && !overwrite); err != nil {
+		return err
 	}
 
-	// Read secret value (TTY hidden double-prompt OR --stdin).
+	// Read user input before locking. Generated values wait for the locked checks.
 	var valBytes []byte
-	if fromStdin {
-		valBytes, err = a.readSecretFromStdin(rawMode)
-		if err != nil {
-			return err
+	if !generate.set {
+		if fromStdin {
+			valBytes, err = a.readSecretFromStdin(rawMode)
+			if err != nil {
+				return err
+			}
+		} else {
+			valBytes, err = a.readConfirmedSecretTTY(key, envName, targetRel)
+			if err != nil {
+				return cryptoErr(err)
+			}
 		}
-	} else {
-		valBytes, err = a.readConfirmedSecretTTY(key, envName, targetRel)
-		if err != nil {
-			return cryptoErr(err)
+		defer clear(valBytes)
+		if bytes.IndexByte(valBytes, 0) >= 0 {
+			return fmt.Errorf("value for %q contains NUL byte (forbidden)", key)
 		}
-	}
-	defer clear(valBytes)
-
-	if bytes.IndexByte(valBytes, 0) >= 0 {
-		return fmt.Errorf("value for %q contains NUL byte (forbidden)", key)
-	}
-	if !utf8.Valid(valBytes) {
-		return fmt.Errorf("value for %q is not valid UTF-8", key)
+		if !utf8.Valid(valBytes) {
+			return fmt.Errorf("value for %q is not valid UTF-8", key)
+		}
 	}
 
 	// Acquire repo lock AFTER reading user input, reload .segel.toml, and perform
@@ -138,8 +173,8 @@ func (a *App) cmdSet(args []string) error {
 	if err != nil {
 		return err
 	}
-	if dotenv.IsDangerousKey(key, curCfg.Run.AllowDangerousEnv) {
-		return fmt.Errorf("refusing dangerous environment variable %q (add %q to [run].allow_dangerous_env in .segel.toml if intentional)", key, key)
+	if err := dotenv.ValidateKeysForConsumption(setKeys, curCfg.Run.AllowDangerousEnv); err != nil {
+		return err
 	}
 	curEnv, curFC, found := curCfg.FindFile(targetRel)
 	if !found || curEnv != envName || curFC.Kind != crypto.KindEnv {
@@ -211,6 +246,18 @@ func (a *App) cmdSet(args []string) error {
 		return fmt.Errorf("target file %q not found in environment %q", targetRel, envName)
 	}
 
+	if generate.set {
+		// Another writer may have created the key since pre-flight.
+		if err := checkGenerateTarget(targetSF.Payload, key, targetRel, overwrite); err != nil {
+			return err
+		}
+		valBytes, err = crypto.GenerateSecret(genSpec)
+		if err != nil {
+			return cryptoErr(err)
+		}
+		defer clear(valBytes)
+	}
+
 	updated, warnDollar, changed, err := dotenv.SetKey(targetSF.Payload, key, string(valBytes))
 	if err != nil {
 		return err
@@ -271,7 +318,46 @@ func (a *App) cmdSet(args []string) error {
 	if err := fsutil.WriteAtomicRoot(root, repoRoot, targetRel, newCT, 0644); err != nil {
 		return err
 	}
-	fmt.Fprintf(a.Stdout, "Set %s in %s (env=%s).\n", key, targetRel, envName)
+	if generate.set {
+		fmt.Fprintf(a.Stdout, "Generated and set %s in %s (%s).\n", key, targetRel, genSpec.Canonical)
+	} else {
+		fmt.Fprintf(a.Stdout, "Set %s in %s (env=%s).\n", key, targetRel, envName)
+	}
+	return nil
+}
+
+// Keep the decrypted pre-flight payload only until verification completes.
+func (a *App) preflightSet(repoRoot string, expected crypto.ExpectedContext, loaded *crypto.LoadedIdentity, key string, requireNew bool) error {
+	_, preSF, err := hashAndOpenRootFile(repoRoot, expected.Path, loaded.Identity, int64(a.Globals.MaxSize))
+	if err != nil {
+		return mapErr(fmt.Errorf("pre-flight decrypt %s: %w", expected.Path, err))
+	}
+	defer clear(preSF.Payload)
+	preDiff, err := crypto.VerifyContext(&preSF.Header, expected)
+	if err != nil {
+		return cryptoErr(err)
+	}
+	if len(preDiff.Removed) > 0 {
+		return fmt.Errorf("environment %q has pending recipient removal(s) on %s; run `segel rekey -e %s` first so env_token is rotated before setting keys", expected.Env, expected.Path, expected.Env)
+	}
+	if requireNew {
+		return checkGenerateTarget(preSF.Payload, key, expected.Path, false)
+	}
+	return nil
+}
+
+func checkGenerateTarget(payload []byte, key, path string, overwrite bool) error {
+	entries, err := dotenv.Parse(payload)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", path, err)
+	}
+	if !overwrite {
+		for _, entry := range entries {
+			if entry.Key == key {
+				return fmt.Errorf("key %q already exists in %s (use --overwrite to replace it)", key, path)
+			}
+		}
+	}
 	return nil
 }
 

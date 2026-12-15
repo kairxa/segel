@@ -300,3 +300,30 @@ func FuzzMerge3Way(f *testing.F) {
 		_, _, _ = Merge3Way(base, ours, theirs, "HEAD", "branch")
 	})
 }
+
+func TestValidateKeysForConsumption(t *testing.T) {
+	for _, key := range []string{"SEGEL_KEY", "SEGEL_IDENTITY_FILE"} {
+		if !IsReservedIdentityKey(key) {
+			t.Errorf("%s must be reserved", key)
+		}
+		// Identity keys take precedence even over an earlier denied variable.
+		entries := []Entry{{Key: "PATH"}, {Key: key, Value: "SECRET_CANARY"}}
+		for _, allowlist := range [][]string{nil, {key}, {"PATH", key}} {
+			err := ValidateKeysForConsumption(entries, allowlist)
+			if err == nil || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "SECRET_CANARY") {
+				t.Errorf("expected redacted identity refusal for %s, got %v", key, err)
+			}
+		}
+	}
+	for _, key := range []string{"SEGEL_KEY_EXTRA", "SEGEL_ENV", "segel_key", "PATH"} {
+		if IsReservedIdentityKey(key) {
+			t.Errorf("%s should not be reserved", key)
+		}
+		if err := ValidateKeysForConsumption([]Entry{{Key: key}}, []string{key}); err != nil {
+			t.Errorf("ordinary allowlist exception for %s: %v", key, err)
+		}
+	}
+	if err := ValidateKeysForConsumption([]Entry{{Key: "PATH"}}, nil); err == nil {
+		t.Fatal("ordinary denylist was bypassed")
+	}
+}

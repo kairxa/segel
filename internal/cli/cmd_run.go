@@ -84,7 +84,7 @@ func (a *App) cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := validateRunKeys(entries, cfg.Run.AllowDangerousEnv); err != nil {
+	if err := dotenv.ValidateKeysForConsumption(entries, cfg.Run.AllowDangerousEnv); err != nil {
 		if requested != nil {
 			return fmt.Errorf("--inject checks all loaded keys before selection: %w", err)
 		}
@@ -115,7 +115,7 @@ func (a *App) cmdRun(args []string) error {
 		if !ok {
 			continue
 		}
-		if isIdentityVar(k) {
+		if dotenv.IsReservedIdentityKey(k) {
 			continue
 		}
 		if _, exists := envMap[k]; !exists {
@@ -185,10 +185,6 @@ func (a *App) cmdRun(args []string) error {
 	return nil
 }
 
-func isIdentityVar(key string) bool {
-	return key == "SEGEL_KEY" || key == "SEGEL_IDENTITY_FILE"
-}
-
 func parseInjectKeys(names []string) (map[string]struct{}, error) {
 	if len(names) == 0 {
 		return nil, nil
@@ -199,7 +195,7 @@ func parseInjectKeys(names []string) (map[string]struct{}, error) {
 		if !dotenv.ValidKey(name) {
 			return nil, usageErr("invalid --inject #%d: repeat --inject KEY for each literal variable name (no values, commas or patterns)", i+1)
 		}
-		if isIdentityVar(name) {
+		if dotenv.IsReservedIdentityKey(name) {
 			return nil, usageErr("--inject #%d names a reserved Segel identity variable", i+1)
 		}
 		if _, dup := keys[name]; dup {
@@ -208,16 +204,6 @@ func parseInjectKeys(names []string) (map[string]struct{}, error) {
 		keys[name] = struct{}{}
 	}
 	return keys, nil
-}
-
-func validateRunKeys(entries []dotenv.Entry, allowlist []string) error {
-	// The same names stripped from the parent are reserved even if allowlisted.
-	for _, e := range entries {
-		if isIdentityVar(e.Key) {
-			return fmt.Errorf("refusing reserved Segel identity variable %q in sealed inputs", e.Key)
-		}
-	}
-	return dotenv.ValidateKeysSafe(entries, allowlist)
 }
 
 func (a *App) cmdExport(args []string) error {
@@ -258,7 +244,7 @@ func (a *App) cmdExport(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := dotenv.ValidateKeysSafe(entries, cfg.Run.AllowDangerousEnv); err != nil {
+	if err := dotenv.ValidateKeysForConsumption(entries, cfg.Run.AllowDangerousEnv); err != nil {
 		return err
 	}
 
