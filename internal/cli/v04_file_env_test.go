@@ -279,12 +279,25 @@ func TestFileEnvExecAndDescriptors(t *testing.T) {
 		t.Fatal(string(out), err)
 	}
 	if runtime.GOOS == "linux" {
-		mustSegel(t, root, env, "run", certFlag, "--", "sh", "-ec", `
+		// Compare against a baseline sh child so non-CLOEXEC fds inherited from
+		// the outer test runner (e.g. GitHub Actions) do not cause false positives,
+		// while any fd leaked by segel still fails immediately.
+		const fdListScript = `
 			for f in /proc/self/fd/*; do
 				case "$f" in */0|*/1|*/2) continue;; esac
-				if [ -e "$f" ]; then echo "unexpected fd $f"; exit 1; fi
-			done
-		`)
+				target=$(readlink "$f" 2>/dev/null) || continue
+				case "$target" in /proc/*/fd) continue;; esac
+				printf '%s=%s\n' "${f##*/}" "$target"
+			done | sort
+		`
+		baseOut, err := exec.Command("sh", "-ec", fdListScript).CombinedOutput()
+		if err != nil {
+			t.Fatalf("baseline fd list: %v\n%s", err, baseOut)
+		}
+		got := mustSegel(t, root, env, "run", certFlag, "--", "sh", "-ec", fdListScript).stdout
+		if got != string(baseOut) {
+			t.Fatalf("child inherited unexpected descriptors:\nbaseline:\n%s\nchild:\n%s", baseOut, got)
+		}
 	}
 	if runtime.GOOS == "darwin" {
 		env = append(env, "CI=true")
