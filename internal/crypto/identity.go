@@ -57,6 +57,7 @@ const (
 	SourceEnvFile IdentitySource = "env_file"
 	SourceEnvKey  IdentitySource = "env_key"
 	SourceDefault IdentitySource = "default"
+	SourceAuto    IdentitySource = "auto"
 )
 
 // LoadedIdentity holds a parsed hybrid PQ identity plus provenance metadata.
@@ -70,9 +71,10 @@ type LoadedIdentity struct {
 
 // ResolveOptions controls identity discovery and passphrase prompting.
 type ResolveOptions struct {
-	FlagPath    string
-	StrictPerms bool
-	WarnWriter  io.Writer
+	FlagPath      string
+	PromptContext string
+	StrictPerms   bool
+	WarnWriter    io.Writer
 	// PassphraseFunc overrides interactive /dev/tty prompting (for tests).
 	PassphraseFunc func(prompt string) ([]byte, error)
 }
@@ -85,14 +87,29 @@ func IsCI() bool {
 
 // DefaultIdentityPath returns ${XDG_CONFIG_HOME:-~/.config}/segel/identity.key.
 func DefaultIdentityPath() (string, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "identity.key"), nil
+}
+
+// ConfigDir returns the absolute directory for Segel identities and local trust.
+func ConfigDir() (string, error) {
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "segel", "identity.key"), nil
+		if !filepath.IsAbs(xdg) {
+			return "", errors.New("XDG_CONFIG_HOME must be absolute")
+		}
+		return filepath.Join(xdg, "segel"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
-	return filepath.Join(home, ".config", "segel", "identity.key"), nil
+	if !filepath.IsAbs(home) {
+		return "", errors.New("HOME must be absolute")
+	}
+	return filepath.Join(home, ".config", "segel"), nil
 }
 
 // PubPathForKey derives the companion public-key sidecar path from a key path.
@@ -185,43 +202,66 @@ func SaveIdentity(keyPath string, id *age.HybridIdentity, passphrase string, wor
 	return nil
 }
 
-// readSidecarPub safely opens pubPath without following symlinks or blocking on
-// FIFOs, verifies S_IFREG, and caps reads at MaxIdentityFileBytes. Returns
-// (pubKey, true, nil) if present, ("", false, nil) ONLY on ENOENT, and fails
-// closed on all other errors (ELOOP, FIFO, EACCES, oversize, invalid key).
-func readSidecarPub(pubPath string) (string, bool, error) {
-	fd, err := unix.Open(pubPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+const identityReadFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+
+func validLeaf(name string) bool {
+	return name != "" && name != "." && name != ".." && filepath.Base(name) == name
+}
+
+func ownedByUser(st *unix.Stat_t) bool {
+	return os.Geteuid() == 0 || int(st.Uid) == os.Geteuid()
+}
+
+// ReadSidecarPubAt reads only a regular, locally owned, non-writable-by-others
+// sidecar inside the pinned directory. Only ENOENT means absent.
+func ReadSidecarPubAt(dirfd int, name string) (*age.HybridRecipient, bool, error) {
+	if !validLeaf(name) {
+		return nil, false, errors.New("invalid sidecar filename")
+	}
+	return readSidecar(dirfd, name, true)
+}
+
+// Legacy public key files can be shared. Preserve their original permissions policy.
+func readSidecarPub(path string) (*age.HybridRecipient, bool, error) {
+	return readSidecar(unix.AT_FDCWD, path, false)
+}
+
+func readSidecar(dirfd int, pubPath string, privateDir bool) (*age.HybridRecipient, bool, error) {
+	fd, err := unix.Openat(dirfd, pubPath, identityReadFlags, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
-			return "", false, nil
+			return nil, false, nil
 		}
 		if errors.Is(err, syscall.ELOOP) {
-			return "", false, fmt.Errorf("refusing symlink public key sidecar %q: %w", pubPath, err)
+			return nil, false, fmt.Errorf("refusing symlink public key sidecar %q: %w", pubPath, err)
 		}
-		return "", false, fmt.Errorf("open public key sidecar %q: %w", pubPath, err)
+		return nil, false, fmt.Errorf("open public key sidecar %q: %w", pubPath, err)
 	}
 	f := os.NewFile(uintptr(fd), pubPath)
 	defer f.Close()
 
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return "", false, fmt.Errorf("fstat public key sidecar %q: %w", pubPath, err)
+		return nil, false, fmt.Errorf("fstat public key sidecar %q: %w", pubPath, err)
 	}
 	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
-		return "", false, fmt.Errorf("public key sidecar %q is not a regular file", pubPath)
+		return nil, false, fmt.Errorf("public key sidecar %q is not a regular file", pubPath)
 	}
-	_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFL, unix.O_RDONLY)
+	if privateDir && (!ownedByUser(&st) || st.Mode&0022 != 0) {
+		return nil, false, fmt.Errorf("unsafe owner or permissions on public key sidecar %q", pubPath)
+	}
 
 	raw, err := readBoundedIdentity(f)
 	if err != nil {
-		return "", false, fmt.Errorf("read public key sidecar %q: %w", pubPath, err)
+		return nil, false, fmt.Errorf("read public key sidecar %q: %w", pubPath, err)
 	}
+	defer clear(raw)
 	pub := strings.TrimSpace(string(raw))
 	r, err := age.ParseHybridRecipient(pub)
 	if err != nil {
-		return "", false, fmt.Errorf("invalid public key in sidecar %q: %w", pubPath, err)
+		return nil, false, fmt.Errorf("invalid public key in sidecar %q", pubPath)
 	}
-	return r.String(), true, nil
+	return r, true, nil
 }
 
 // ReadRecipientFile accepts only a standalone hybrid public key. Never
@@ -231,7 +271,7 @@ func ReadRecipientFile(path string) (string, error) {
 	if err != nil || !found {
 		return "", errors.New("expected a readable regular file containing one age1pq1 public key (use the .pub file)")
 	}
-	return pub, nil
+	return pub.String(), nil
 }
 
 // ReadPublicKey returns the public key for keyPath. If keyPath is unencrypted,
@@ -256,10 +296,10 @@ func ReadPublicKey(keyPath string) (string, error) {
 			return loaded.Identity.Recipient().String(), nil
 		}
 		if prompted && hasSidecar {
-			return pubStr, nil
+			return pubStr.String(), nil
 		}
 		if errors.Is(lerr, syscall.ENOENT) && hasSidecar {
-			return pubStr, nil
+			return pubStr.String(), nil
 		}
 		if prompted && !hasSidecar {
 			return "", fmt.Errorf("identity %q is passphrase-protected and companion %q is missing", keyPath, PubPathForKey(keyPath))
@@ -303,64 +343,108 @@ func ResolveIdentity(opts ResolveOptions) (*LoadedIdentity, error) {
 	return LoadIdentityFromFile(defPath, SourceDefault, opts)
 }
 
-// LoadIdentityFromFile reads, permission-checks, optionally decrypts (scrypt),
-// parses, and cross-checks a hybrid PQ identity file.
-func LoadIdentityFromFile(path string, src IdentitySource, opts ResolveOptions) (*LoadedIdentity, error) {
-	isFD := IsDescriptorPath(path) // Checked on UNCLEANED path string!
+// ValidateIdentityFileMetaAt checks a candidate without reading private key bytes.
+func ValidateIdentityFileMetaAt(dirfd int, name string, strictPerms bool) error {
+	if !validLeaf(name) {
+		return errors.New("invalid identity filename")
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("stat identity file %q: %w", name, err)
+	}
+	return checkIdentityMeta(&st, name, ResolveOptions{StrictPerms: strictPerms})
+}
 
-	var raw []byte
-	if isFD {
+func checkIdentityMeta(st *unix.Stat_t, path string, opts ResolveOptions) error {
+	if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
+		return fmt.Errorf("identity file %q is not a regular file", path)
+	}
+
+	euid := os.Geteuid()
+	if !ownedByUser(st) {
+		return fmt.Errorf("identity file %q is owned by uid %d, expected %d", path, st.Uid, euid)
+	}
+	perm := st.Mode & 0777
+	if perm&0022 != 0 {
+		return fmt.Errorf("refusing group/world-writable identity file %q (mode %04o; run chmod 0600)", path, perm)
+	}
+	if perm&0044 != 0 {
+		if IsCI() && !opts.StrictPerms {
+			if opts.WarnWriter != nil {
+				fmt.Fprintf(opts.WarnWriter, "segel: warning: identity file %q has permissive mode %04o in CI\n", path, perm)
+			}
+		} else {
+			return fmt.Errorf("refusing group/world-readable identity file %q (mode %04o; run chmod 0600)", path, perm)
+		}
+	}
+
+	return nil
+}
+
+// LoadIdentityFromFile loads a legacy identity and checks its companion if present.
+func LoadIdentityFromFile(path string, src IdentitySource, opts ResolveOptions) (*LoadedIdentity, error) {
+	if IsDescriptorPath(path) {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, fmt.Errorf("open fd identity %q: %w", path, err)
 		}
 		defer f.Close()
-		raw, err = readBoundedIdentity(f)
-		if err != nil {
-			return nil, fmt.Errorf("read fd identity %q: %w", path, err)
-		}
-	} else {
-		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
-		if err != nil {
-			if errors.Is(err, syscall.ELOOP) {
-				return nil, fmt.Errorf("refusing symlink identity file %q: %w", path, err)
-			}
-			return nil, fmt.Errorf("open identity file %q: %w", path, err)
-		}
-		f := os.NewFile(uintptr(fd), path)
-		defer f.Close()
+		return decodeIdentity(f, path, src, true, opts)
+	}
+	loaded, err := loadRegularIdentity(unix.AT_FDCWD, path, path, src, opts)
+	if err != nil {
+		return nil, err
+	}
+	pubPath := PubPathForKey(path)
+	pub, found, err := readSidecarPub(pubPath)
+	if err != nil {
+		return nil, err
+	}
+	if found && pub.String() != loaded.Identity.Recipient().String() {
+		return nil, fmt.Errorf("identity %q public key does not match companion sidecar %q", path, pubPath)
+	}
+	return loaded, nil
+}
 
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			return nil, fmt.Errorf("fstat identity file %q: %w", path, err)
-		}
-		if (st.Mode & unix.S_IFMT) != unix.S_IFREG {
-			return nil, fmt.Errorf("identity file %q is not a regular file", path)
-		}
-		_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFL, unix.O_RDONLY)
+// LoadIdentityAt uses displayPath only for diagnostics, never for opening the key or its sidecar.
+func LoadIdentityAt(dirfd int, name, displayPath string, source IdentitySource, expected *age.HybridRecipient, opts ResolveOptions) (*LoadedIdentity, error) {
+	if !validLeaf(name) || expected == nil {
+		return nil, errors.New("invalid identity filename or missing expected recipient")
+	}
+	loaded, err := loadRegularIdentity(dirfd, name, displayPath, source, opts)
+	if err != nil {
+		return nil, err
+	}
+	if loaded.Identity.Recipient().String() != expected.String() {
+		return nil, fmt.Errorf("identity %q public key does not match approved sidecar", displayPath)
+	}
+	return loaded, nil
+}
 
-		euid := os.Geteuid()
-		if euid != 0 && int(st.Uid) != euid {
-			return nil, fmt.Errorf("identity file %q is owned by uid %d, expected %d", path, st.Uid, euid)
+func loadRegularIdentity(dirfd int, name, path string, src IdentitySource, opts ResolveOptions) (*LoadedIdentity, error) {
+	fd, err := unix.Openat(dirfd, name, identityReadFlags, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("refusing symlink identity file %q: %w", path, err)
 		}
-		perm := st.Mode & 0777
-		if perm&0022 != 0 {
-			return nil, fmt.Errorf("refusing group/world-writable identity file %q (mode %04o; run chmod 0600)", path, perm)
-		}
-		if perm&0044 != 0 {
-			if IsCI() && !opts.StrictPerms {
-				if opts.WarnWriter != nil {
-					fmt.Fprintf(opts.WarnWriter, "segel: warning: identity file %q has permissive mode %04o in CI\n", path, perm)
-				}
-			} else {
-				return nil, fmt.Errorf("refusing group/world-readable identity file %q (mode %04o; run chmod 0600)", path, perm)
-			}
-		}
+		return nil, fmt.Errorf("open identity file %q: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, fmt.Errorf("fstat identity file %q: %w", path, err)
+	}
+	if err := checkIdentityMeta(&st, path, opts); err != nil {
+		return nil, err
+	}
+	return decodeIdentity(f, path, src, false, opts)
+}
 
-		raw, err = readBoundedIdentity(f)
-		if err != nil {
-			return nil, fmt.Errorf("read identity file %q: %w", path, err)
-		}
+func decodeIdentity(f *os.File, path string, src IdentitySource, isFD bool, opts ResolveOptions) (*LoadedIdentity, error) {
+	raw, err := readBoundedIdentity(f)
+	if err != nil {
+		return nil, fmt.Errorf("read identity file %q: %w", path, err)
 	}
 	defer clear(raw)
 
@@ -394,18 +478,6 @@ func LoadIdentityFromFile(path string, src IdentitySource, opts ResolveOptions) 
 		return nil, fmt.Errorf("parse identity %q: %w", path, err)
 	}
 
-	// Safely cross-check sibling .pub sidecar if present (fail closed on symlink/FIFO/read error).
-	if !isFD {
-		pubPath := PubPathForKey(path)
-		pubStr, exists, serr := readSidecarPub(pubPath)
-		if serr != nil {
-			return nil, serr
-		}
-		if exists && pubStr != id.Recipient().String() {
-			return nil, fmt.Errorf("identity %q public key does not match companion sidecar %q", path, pubPath)
-		}
-	}
-
 	return &LoadedIdentity{
 		Identity:  id,
 		Source:    src,
@@ -432,7 +504,11 @@ func decryptScryptIdentity(r io.Reader, path string, opts ResolveOptions) ([]byt
 	if promptFn == nil {
 		promptFn = ReadPassphraseTTY
 	}
-	passBytes, err := promptFn(fmt.Sprintf("Enter passphrase for %s: ", path))
+	label := SanitizeDisplay(path)
+	if opts.PromptContext != "" {
+		label += fmt.Sprintf(" (%s)", opts.PromptContext)
+	}
+	passBytes, err := promptFn(fmt.Sprintf("Enter passphrase for %s: ", label))
 	if err != nil {
 		return nil, fmt.Errorf("read passphrase: %w", err)
 	}

@@ -327,6 +327,101 @@ func (a *App) loadIdentity() (*crypto.LoadedIdentity, error) {
 	return loaded, nil
 }
 
+func (a *App) hasIdentityOverride() bool {
+	return a.Globals.IdentityPath != "" || os.Getenv("SEGEL_IDENTITY_FILE") != "" || os.Getenv("SEGEL_KEY") != ""
+}
+
+func (a *App) loadIdentityForEnv(repoRoot string, cfg *config.Config, envName string, allowAuto bool) (*crypto.LoadedIdentity, *crypto.TrustBinding, error) {
+	if !allowAuto || envName == "" {
+		loaded, err := a.loadIdentity()
+		return loaded, nil, err
+	}
+	fps, err := cfg.EnvFingerprints(envName)
+	if err != nil {
+		return nil, nil, err
+	}
+	humans, err := cfg.EnvHumanFingerprints(envName)
+	if err != nil {
+		return nil, nil, err
+	}
+	return a.resolveIdentityRequest(crypto.AutoIdentityRequest{
+		RepoRoot: repoRoot, RepoID: cfg.RepoID, Env: envName, EnvFingerprints: fps, HumanFingerprints: humans,
+	})
+}
+
+func (a *App) resolveIdentityRequest(req crypto.AutoIdentityRequest) (*crypto.LoadedIdentity, *crypto.TrustBinding, error) {
+	req.FlagPath = a.Globals.IdentityPath
+	req.StrictPerms = a.Globals.StrictPerms
+	req.WarnWriter = a.Stderr
+	// Approval is local and interactive even when --yes was supplied.
+	req.ConfirmFunc = func(b crypto.TrustBinding, path string) (bool, error) {
+		return a.confirmTTY(fmt.Sprintf("Trust automatic identity selection for this repository?\n  Repository: %s\n  repo_id: %s\n  Environment: %s\n  Key: %s\n  Fingerprint: %s",
+			crypto.SanitizeDisplay(b.RepoRoot), crypto.SanitizeDisplay(b.RepoID), crypto.SanitizeDisplay(b.Env), crypto.SanitizeDisplay(path), crypto.SanitizeDisplay(b.Fingerprint)))
+	}
+	loaded, binding, err := crypto.ResolveIdentityForEnv(req)
+	if err == nil && binding != nil {
+		// Approval and unlocking may both have blocked on interactive input.
+		if err := checkAutoRepoRoot(req.RepoRoot, binding); err != nil {
+			return nil, nil, err
+		}
+	}
+	return loaded, binding, cryptoErr(err)
+}
+
+func canonicalRepoRoot(root string) (string, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+func checkAutoRepoRoot(root string, binding *crypto.TrustBinding) error {
+	current, err := canonicalRepoRoot(root)
+	if err != nil || current != binding.RepoRoot {
+		return cryptoErr(errors.New("automatic identity no longer matches the repository root"))
+	}
+	return nil
+}
+
+// Each snapshot decrypted with a split identity must independently authorize it.
+func authorizeAutoSnapshot(curCfg *config.Config, envName string, loaded *crypto.LoadedIdentity, binding *crypto.TrustBinding) error {
+	if binding == nil && (loaded == nil || loaded.Source != crypto.SourceAuto) {
+		return nil
+	}
+	if binding == nil || loaded == nil || loaded.Source != crypto.SourceAuto || loaded.Identity == nil ||
+		binding.Env != envName || binding.RepoID != curCfg.RepoID ||
+		binding.Fingerprint != crypto.RecipientFingerprint(loaded.Identity.Recipient()) {
+		return errors.New("automatic identity no longer matches the repository or environment")
+	}
+	fps, err := curCfg.EnvHumanFingerprints(envName)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(fps, binding.Fingerprint) {
+		return errors.New("automatic identity is no longer a human recipient")
+	}
+	return nil
+}
+
+func revalidateAutoIdentity(repoRoot string, curCfg *config.Config, envName string, loaded *crypto.LoadedIdentity, binding *crypto.TrustBinding) error {
+	if err := authorizeAutoSnapshot(curCfg, envName, loaded, binding); err != nil {
+		return cryptoErr(err)
+	}
+	if binding == nil {
+		return nil
+	}
+	if err := checkAutoRepoRoot(repoRoot, binding); err != nil {
+		return err
+	}
+	return cryptoErr(crypto.VerifyTrustBinding(*binding))
+}
+
+// The transaction checks OldConfig against disk under lock before this runs.
+func autoIdentityCheck(repoRoot string, cfg *config.Config, envName string, loaded *crypto.LoadedIdentity, binding *crypto.TrustBinding) func() error {
+	return func() error { return revalidateAutoIdentity(repoRoot, cfg, envName, loaded, binding) }
+}
+
 func envNames(cfg *config.Config) []string {
 	names := make([]string, 0, len(cfg.Environments))
 	for name := range cfg.Environments {
@@ -342,6 +437,11 @@ func (a *App) findRepoAndConfig() (string, *config.Config, error) {
 		return "", nil, err
 	}
 	repoRoot, err := config.FindRepoRoot(cwd)
+	if err != nil {
+		return "", nil, err
+	}
+	// Keep using the physical workspace if a logical PWD symlink is redirected.
+	repoRoot, err = canonicalRepoRoot(repoRoot)
 	if err != nil {
 		return "", nil, err
 	}
@@ -420,31 +520,31 @@ func resolveExistingAncestor(absDir string) (string, error) {
 	}
 }
 
-// resolveEnvName resolves the target environment name according to precedence:
+// resolveEnvNameWithSource resolves the target environment name according to precedence:
 // explicit `-e` -> `SEGEL_ENV` -> `$CI_ENVIRONMENT_NAME` (if matching a declared env) -> sole env.
-func resolveEnvName(cfg *config.Config, explicit string) (string, error) {
+func resolveEnvNameWithSource(cfg *config.Config, explicit string) (string, string, error) {
 	names := envNames(cfg)
 	if explicit != "" {
 		if _, ok := cfg.Environments[explicit]; !ok {
-			return "", fmt.Errorf("unknown environment %q (declared: %s)", explicit, strings.Join(names, ", "))
+			return "", "", fmt.Errorf("unknown environment %q (declared: %s)", explicit, strings.Join(names, ", "))
 		}
-		return explicit, nil
+		return explicit, "flag", nil
 	}
 	if env := strings.TrimSpace(os.Getenv("SEGEL_ENV")); env != "" {
 		if _, ok := cfg.Environments[env]; !ok {
-			return "", fmt.Errorf("SEGEL_ENV=%q is not a declared environment (declared: %s)", env, strings.Join(names, ", "))
+			return "", "", fmt.Errorf("SEGEL_ENV=%q is not a declared environment (declared: %s)", env, strings.Join(names, ", "))
 		}
-		return env, nil
+		return env, "SEGEL_ENV", nil
 	}
 	if ciEnv := strings.TrimSpace(os.Getenv("CI_ENVIRONMENT_NAME")); ciEnv != "" {
 		if _, ok := cfg.Environments[ciEnv]; ok {
-			return ciEnv, nil
+			return ciEnv, "CI_ENVIRONMENT_NAME", nil
 		}
 	}
 	if len(names) == 1 {
-		return names[0], nil
+		return names[0], "sole", nil
 	}
-	return "", fmt.Errorf("multiple environments declared (%s); specify -e <env> or set SEGEL_ENV", strings.Join(names, ", "))
+	return "", "", fmt.Errorf("multiple environments declared (%s); specify -e <env> or set SEGEL_ENV", strings.Join(names, ", "))
 }
 
 // confirmTTY prompts the user on /dev/tty (never piped stdin) to confirm an action.

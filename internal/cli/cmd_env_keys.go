@@ -13,6 +13,7 @@ import (
 	"github.com/kairxa/segel/internal/crypto"
 	"github.com/kairxa/segel/internal/dotenv"
 	"github.com/kairxa/segel/internal/fsutil"
+	"github.com/kairxa/segel/internal/tx"
 )
 
 func (a *App) cmdEnvCheckKeys(args []string) error {
@@ -64,7 +65,14 @@ func (a *App) cmdEnvCheckKeys(args []string) error {
 		schemaSet[e.Key] = struct{}{}
 	}
 
-	loaded, err := a.loadIdentity()
+	var resolved, source string
+	if !allEnvs {
+		resolved, source, err = resolveEnvNameWithSource(cfg, envFlag)
+		if err != nil {
+			return usageErr("%v", err)
+		}
+	}
+	loaded, _, err := a.loadIdentityForEnv(repoRoot, cfg, resolved, source != "CI_ENVIRONMENT_NAME")
 	if err != nil {
 		return err
 	}
@@ -106,16 +114,12 @@ func (a *App) cmdEnvCheckKeys(args []string) error {
 			return cryptoErr(errors.New("active identity has no decrypt access to any non-empty kind=env environment"))
 		}
 	} else {
-		resolved, rerr := resolveEnvName(cfg, envFlag)
-		if rerr != nil {
-			return usageErr("%v", rerr)
-		}
 		targetEnvs = []string{resolved}
 	}
 
 	failed := false
 	for _, eName := range targetEnvs {
-		entries, derr := a.decryptAndParseEnvEntries(repoRoot, cfg, eName, nil, loaded)
+		entries, derr := a.decryptNamedEnv(repoRoot, cfg, eName, loaded)
 		if derr != nil {
 			return derr
 		}
@@ -184,7 +188,7 @@ func (a *App) cmdEnvSyncExample(args []string) error {
 	if err != nil {
 		return err
 	}
-	envName, err := resolveEnvName(cfg, envFlag)
+	envName, source, err := resolveEnvNameWithSource(cfg, envFlag)
 	if err != nil {
 		return usageErr("%v", err)
 	}
@@ -206,13 +210,29 @@ func (a *App) cmdEnvSyncExample(args []string) error {
 		return err
 	}
 
-	loaded, err := a.loadIdentity()
+	loaded, binding, err := a.loadIdentityForEnv(repoRoot, cfg, envName, source != "CI_ENVIRONMENT_NAME")
 	if err != nil {
 		return err
 	}
 
+	lk, err := tx.LockRepo(repoRoot)
+	if err != nil {
+		return err
+	}
+	defer lk.Release()
+	curCfg, err := config.LoadFromRoot(repoRoot)
+	if err != nil {
+		return err
+	}
+	if err := revalidateAutoIdentity(repoRoot, curCfg, envName, loaded, binding); err != nil {
+		return err
+	}
+	if err := validateSyncExampleTarget(curCfg, relOut); err != nil {
+		return err
+	}
+
 	// Decrypt source env and extract ONLY key names in deterministic declaration order!
-	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, envName, nil, loaded)
+	entries, err := a.decryptNamedEnv(repoRoot, curCfg, envName, loaded)
 	if err != nil {
 		return err
 	}
@@ -296,4 +316,12 @@ func validateSyncExampleTarget(cfg *config.Config, relPath string) error {
 		return fmt.Errorf("refusing sync-example target %q: must be listed in [check].allow_plaintext in %s (default: .env.example)", relPath, config.ConfigFileName)
 	}
 	return nil
+}
+
+func (a *App) decryptNamedEnv(repoRoot string, cfg *config.Config, envName string, loaded *crypto.LoadedIdentity) ([]dotenv.Entry, error) {
+	targets, _, err := a.resolveEnvTargets(repoRoot, cfg, envName, nil)
+	if err != nil {
+		return nil, err
+	}
+	return a.decryptAndParseEnvEntries(repoRoot, cfg, targets, loaded)
 }

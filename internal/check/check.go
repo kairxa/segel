@@ -33,6 +33,7 @@ type Options struct {
 	DecryptEnv      string // optional --decrypt -e <env> for key-bearing check
 	Recovery        bool   // require a recovery recipient and a nonempty committed environment
 	Identity        *age.HybridIdentity
+	IdentityLoader  func(activeCfg *config.Config, envName string) (*age.HybridIdentity, error)
 	MaxPayloadBytes int64
 }
 
@@ -183,6 +184,13 @@ func Run(opts Options) (*Result, error) {
 
 	// Optional --decrypt -e <env> key-bearing full AEAD + context + exact rcpt check.
 	if opts.DecryptEnv != "" && activeCfg != nil && res.OK() {
+		if opts.Identity == nil && opts.IdentityLoader != nil && !opts.Recovery {
+			id, err := opts.IdentityLoader(activeCfg, opts.DecryptEnv)
+			if err != nil {
+				return nil, err
+			}
+			opts.Identity = id
+		}
 		if opts.Identity == nil {
 			return nil, errors.New("--decrypt requires a loaded hybrid PQ identity")
 		}

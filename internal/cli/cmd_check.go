@@ -94,17 +94,30 @@ func (a *App) cmdCheck(args []string) error {
 		}
 		repoRoot = top
 	}
+	repoRoot, err = canonicalRepoRoot(repoRoot)
+	if err != nil {
+		return err
+	}
 	if err := a.requireGitRepo(repoRoot); err != nil {
 		return err
 	}
 
 	var id *age.HybridIdentity
-	if decryptFlag {
+	var loader func(*config.Config, string) (*age.HybridIdentity, error)
+	if recovery {
 		loaded, lerr := a.loadIdentity()
 		if lerr != nil {
 			return lerr
 		}
 		id = loaded.Identity
+	} else if decryptFlag {
+		loader = func(activeCfg *config.Config, env string) (*age.HybridIdentity, error) {
+			loaded, _, err := a.loadIdentityForEnv(repoRoot, activeCfg, env, true)
+			if err != nil {
+				return nil, err
+			}
+			return loaded.Identity, nil
+		}
 	}
 
 	res, err := check.Run(check.Options{
@@ -115,6 +128,7 @@ func (a *App) cmdCheck(args []string) error {
 		DecryptEnv:      envName,
 		Recovery:        recovery,
 		Identity:        id,
+		IdentityLoader:  loader,
 		MaxPayloadBytes: int64(a.Globals.MaxSize),
 	})
 	if err != nil {

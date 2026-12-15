@@ -115,7 +115,7 @@ func (a *App) cmdSet(args []string) error {
 	}
 
 	// Load identity BEFORE prompting for the secret value and BEFORE acquiring the repo lock!
-	loaded, err := a.loadIdentity()
+	loaded, binding, err := a.loadIdentityForEnv(repoRoot, cfg, envName, true)
 	if err != nil {
 		return err
 	}
@@ -171,6 +171,9 @@ func (a *App) cmdSet(args []string) error {
 
 	curCfg, err := config.LoadFromRoot(repoRoot)
 	if err != nil {
+		return err
+	}
+	if err := revalidateAutoIdentity(repoRoot, curCfg, envName, loaded, binding); err != nil {
 		return err
 	}
 	if err := dotenv.ValidateKeysForConsumption(setKeys, curCfg.Run.AllowDangerousEnv); err != nil {
@@ -394,7 +397,7 @@ func (a *App) cmdUnset(args []string) error {
 	}
 
 	// Load identity BEFORE acquiring repo lock!
-	loaded, err := a.loadIdentity()
+	loaded, binding, err := a.loadIdentityForEnv(repoRoot, cfg, envName, true)
 	if err != nil {
 		return err
 	}
@@ -407,6 +410,9 @@ func (a *App) cmdUnset(args []string) error {
 
 	curCfg, err := config.LoadFromRoot(repoRoot)
 	if err != nil {
+		return err
+	}
+	if err := revalidateAutoIdentity(repoRoot, curCfg, envName, loaded, binding); err != nil {
 		return err
 	}
 	if _, ok := curCfg.Environments[envName]; !ok {
@@ -581,16 +587,15 @@ func (a *App) cmdGet(args []string) error {
 	if err != nil {
 		return err
 	}
-	loaded, err := a.loadIdentity()
-	if err != nil {
-		return err
-	}
-
 	var extraFiles []string
 	if fileFlag != "" {
 		extraFiles = []string{fileFlag}
 	}
-	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, envFlag, extraFiles, loaded)
+	targets, loaded, err := a.loadEnvTargets(repoRoot, cfg, envFlag, extraFiles)
+	if err != nil {
+		return err
+	}
+	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, targets, loaded)
 	if err != nil {
 		return err
 	}

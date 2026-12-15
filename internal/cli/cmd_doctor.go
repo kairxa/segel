@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -36,7 +37,7 @@ func (a *App) cmdDoctor(args []string) error {
 		fmt.Fprintf(a.Stdout, "%-5s %s\n", level, message)
 	}
 	fmt.Fprintln(a.Stdout, "Working configuration and local permissions (no decryption)")
-	report(doctorIdentity(a.Globals.IdentityPath))
+	a.doctorIdentities(cfg, report)
 	report(doctorHook(root))
 
 	// Configuration validation guarantees that two aliases never share a key.
@@ -96,6 +97,71 @@ func (a *App) cmdDoctor(args []string) error {
 	return nil
 }
 
+func (a *App) doctorIdentities(cfg *config.Config, report func(string, string)) {
+	if a.hasIdentityOverride() {
+		report(doctorIdentity(a.Globals.IdentityPath))
+		return
+	}
+	def, err := crypto.DefaultIdentityPath()
+	if err != nil {
+		report("WARN", "No default identity location. Specify -i FILE.")
+		return
+	}
+	// Pin the directory before inspecting any split keys or public sidecars.
+	fd, err := unix.Open(filepath.Dir(def), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		report(doctorIdentity(def))
+		return
+	}
+	if err != nil {
+		report("WARN", "Unsafe or inaccessible config directory. Use a real directory owned by your user.")
+		return
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || int(st.Uid) != os.Geteuid() || st.Mode&0022 != 0 {
+		report("WARN", "Unsafe config directory. Check ownership and remove group and world write permissions.")
+		return
+	}
+	haveSplit := false
+	for _, env := range envNames(cfg) {
+		if env == "identity" {
+			continue
+		}
+		name := env + ".key"
+		if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
+			continue
+		} else if err != nil {
+			report("WARN", name+": Cannot inspect identity file.")
+			continue
+		}
+		level, message := doctorIdentityMeta(fd, name, &st)
+		report(level, name+": "+message)
+		pub, found, err := crypto.ReadSidecarPubAt(fd, env+".pub")
+		if err != nil || !found {
+			report("WARN", env+".pub: Missing, invalid or unsafe public key sidecar.")
+			continue
+		}
+		humans, err := cfg.EnvHumanFingerprints(env)
+		if err != nil || !slices.Contains(humans, crypto.RecipientFingerprint(pub)) {
+			report("WARN", env+".pub: Public key is not a human recipient of "+env+".")
+			continue
+		}
+		if level == "OK" {
+			haveSplit = true
+		}
+	}
+	if err := unix.Fstatat(fd, "identity.key", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if haveSplit && errors.Is(err, unix.ENOENT) {
+			report("INFO", "Using separate environment identity files. No default identity.key.")
+		} else {
+			report("WARN", "Identity file missing or inaccessible. Check -i or run segel keygen for a new identity.")
+		}
+		return
+	}
+	report(doctorIdentityMeta(fd, "identity.key", &st))
+}
+
 // Do not unlock an identity, read its bytes or trust a public sidecar as
 // evidence that the corresponding private file exists.
 func doctorIdentity(path string) (string, string) {
@@ -119,13 +185,17 @@ func doctorIdentity(path string) (string, string) {
 	if err := unix.Lstat(path, &st); err != nil {
 		return "WARN", "Identity file missing or inaccessible. Check -i or run segel keygen for a new identity."
 	}
+	return doctorIdentityMeta(unix.AT_FDCWD, path, &st)
+}
+
+func doctorIdentityMeta(fd int, path string, st *unix.Stat_t) (string, string) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return "WARN", "Select a regular identity file directly."
 	}
 	if os.Geteuid() != 0 && int(st.Uid) != os.Geteuid() {
 		return "WARN", "Identity has a different owner. Select a key owned by your user."
 	}
-	if st.Mode&0077 != 0 || st.Mode&0400 == 0 || unix.Access(path, unix.R_OK) != nil {
+	if st.Mode&0077 != 0 || st.Mode&0400 == 0 || unix.Faccessat(fd, path, unix.R_OK, 0) != nil {
 		return "WARN", "Identity permissions need attention. Check ownership and use chmod 0600 on your private key."
 	}
 	return "OK", "Identity file permissions are private. Key contents were not checked."

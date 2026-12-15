@@ -215,6 +215,8 @@ func CheckPostMergeTokenSkew(repoRoot string, cfg *config.Config, envName string
 
 // ResealOptions configures a transactional 3-phase multi-file re-seal mutation.
 type ResealOptions struct {
+	// PreCommitCheck revalidates the caller’s authorization under the repo lock.
+	PreCommitCheck       func() error
 	RepoRoot             string
 	OldConfig            *config.Config
 	NewConfig            *config.Config
@@ -277,6 +279,12 @@ func Execute(opts ResealOptions) (*ResealResult, error) {
 	// Verify on-disk .segel.toml has not changed concurrently before we took the lock!
 	if err := verifyConfigNotStale(opts.RepoRoot, opts.OldConfig); err != nil {
 		return nil, err
+	}
+
+	if opts.PreCommitCheck != nil {
+		if err := opts.PreCommitCheck(); err != nil {
+			return nil, err
+		}
 	}
 
 	// Phase 0: clean-tree precondition (inside Git repos; fail closed on toplevel mismatch!).

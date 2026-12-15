@@ -462,6 +462,14 @@ func (a *App) cmdStatus(args []string) error {
 		accessStr := "no-access"
 		if canDecrypt {
 			accessStr = "decryptable"
+		} else if !a.hasIdentityOverride() && !IsCI() {
+			if candidate, err := a.probeSplitIdentity(repoRoot, cfg, envName); err == nil && candidate != nil {
+				trust := "untrusted"
+				if crypto.VerifyTrustBinding(*candidate) == nil {
+					trust = "trusted"
+				}
+				accessStr = fmt.Sprintf("configured recipient match (%s, %s)", candidate.KeyName, trust)
+			}
 		}
 		var notes []string
 		if cfg.NonCIRecipientCount(envName) < 2 {
@@ -496,6 +504,20 @@ func (a *App) cmdStatus(args []string) error {
 			envName, accessStr, len(envCfg.Files), len(envCfg.Recipients), noteStr)
 	}
 	return nil
+}
+
+func (a *App) probeSplitIdentity(repoRoot string, cfg *config.Config, envName string) (*crypto.TrustBinding, error) {
+	humans, err := cfg.EnvHumanFingerprints(envName)
+	if err != nil {
+		return nil, err
+	}
+	fps, err := cfg.EnvFingerprints(envName)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.ProbeSplitIdentity(crypto.AutoIdentityRequest{
+		RepoRoot: repoRoot, RepoID: cfg.RepoID, Env: envName, EnvFingerprints: fps, HumanFingerprints: humans, StrictPerms: a.Globals.StrictPerms,
+	})
 }
 
 func (a *App) probeActivePubkey() (pub, source string, err error) {

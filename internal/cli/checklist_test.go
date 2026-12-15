@@ -118,7 +118,7 @@ func TestCollectUpstreamRotationChecklistFlagsTamperedOnDiskBlob(t *testing.T) {
 		cfg,
 		[]string{"dev"},
 		crypto.RecipientFingerprint(bob.Recipient()),
-		alice,
+		&crypto.LoadedIdentity{Identity: alice, Source: crypto.SourceFlag}, nil,
 		crypto.DefaultMaxPayloadBytes,
 	)
 	want := ".env.dev.segel (unverifiable envelope — rotate all keys in this file)"

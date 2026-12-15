@@ -52,7 +52,15 @@ func (a *App) cmdRun(args []string) error {
 		return err
 	}
 
-	loaded, err := a.loadIdentity()
+	targets, source, targetErr := a.resolveEnvTargets(repoRoot, cfg, envFlag, extraFiles)
+	if targetErr != nil && !consumeIdentity {
+		return targetErr
+	}
+	if consumeIdentity && os.Getenv("SEGEL_IDENTITY_FILE") == "" {
+		return cryptoErr(errors.New("--consume-identity requires SEGEL_IDENTITY_FILE"))
+	}
+	allowAuto := !consumeIdentity && source != "CI_ENVIRONMENT_NAME"
+	loaded, _, err := a.loadIdentityForEnv(repoRoot, cfg, singleTargetEnv(targets), allowAuto)
 	if err != nil {
 		return err
 	}
@@ -80,7 +88,10 @@ func (a *App) cmdRun(args []string) error {
 		}()
 	}
 
-	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, envFlag, extraFiles, loaded)
+	if targetErr != nil {
+		return targetErr
+	}
+	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, targets, loaded)
 	if err != nil {
 		return err
 	}
@@ -235,12 +246,12 @@ func (a *App) cmdExport(args []string) error {
 	if err != nil {
 		return err
 	}
-	loaded, err := a.loadIdentity()
+	targets, loaded, err := a.loadEnvTargets(repoRoot, cfg, envFlag, extraFiles)
 	if err != nil {
 		return err
 	}
 
-	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, envFlag, extraFiles, loaded)
+	entries, err := a.decryptAndParseEnvEntries(repoRoot, cfg, targets, loaded)
 	if err != nil {
 		return err
 	}
@@ -294,46 +305,75 @@ func (a *App) cmdExport(args []string) error {
 	return err
 }
 
-func (a *App) decryptAndParseEnvEntries(repoRoot string, cfg *config.Config, envFlag string, extraFiles []string, loaded *crypto.LoadedIdentity) ([]dotenv.Entry, error) {
-	type targetFile struct {
-		envName string
-		relPath string
-		kind    crypto.Kind
-	}
-	var targets []targetFile
+type envTarget struct {
+	envName string
+	relPath string
+	kind    crypto.Kind
+}
+
+func (a *App) resolveEnvTargets(repoRoot string, cfg *config.Config, envFlag string, extraFiles []string) ([]envTarget, string, error) {
+	var source string
+	var targets []envTarget
 	if len(extraFiles) > 0 {
 		for _, rawPath := range extraFiles {
 			rel, err := a.resolveRepoRelPath(repoRoot, rawPath)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			eName, fcfg, found := cfg.FindFile(rel)
 			if !found {
-				return nil, fmt.Errorf("--file %q is not declared in %s", rel, config.ConfigFileName)
+				return nil, "", fmt.Errorf("--file %q is not declared in %s", rel, config.ConfigFileName)
 			}
 			if fcfg.Kind != crypto.KindEnv {
-				return nil, fmt.Errorf("--file %q has kind=%q (expected kind=env)", rel, fcfg.Kind)
+				return nil, "", fmt.Errorf("--file %q has kind=%q (expected kind=env)", rel, fcfg.Kind)
 			}
 			if envFlag != "" && eName != envFlag {
-				return nil, fmt.Errorf("--file %q belongs to environment %q, not -e %q", rel, eName, envFlag)
+				return nil, "", fmt.Errorf("--file %q belongs to environment %q, not -e %q", rel, eName, envFlag)
 			}
-			targets = append(targets, targetFile{envName: eName, relPath: rel, kind: fcfg.Kind})
+			targets = append(targets, envTarget{envName: eName, relPath: rel, kind: fcfg.Kind})
 		}
 	} else {
-		envName, err := resolveEnvName(cfg, envFlag)
+		envName, resolvedSource, err := resolveEnvNameWithSource(cfg, envFlag)
+		source = resolvedSource
 		if err != nil {
-			return nil, usageErr("%v", err)
+			return nil, "", usageErr("%v", err)
 		}
 		for _, f := range cfg.Environments[envName].Files {
 			if f.Kind == crypto.KindEnv {
-				targets = append(targets, targetFile{envName: envName, relPath: f.Path, kind: f.Kind})
+				targets = append(targets, envTarget{envName: envName, relPath: f.Path, kind: f.Kind})
 			}
 		}
 		if len(targets) == 0 {
-			return nil, fmt.Errorf("environment %q has no kind=env sealed files", envName)
+			return nil, "", fmt.Errorf("environment %q has no kind=env sealed files", envName)
 		}
 	}
 
+	return targets, source, nil
+}
+
+func singleTargetEnv(targets []envTarget) string {
+	if len(targets) == 0 {
+		return ""
+	}
+	env := targets[0].envName
+	for _, t := range targets[1:] {
+		if t.envName != env {
+			return ""
+		}
+	}
+	return env
+}
+
+func (a *App) loadEnvTargets(repoRoot string, cfg *config.Config, envFlag string, extraFiles []string) ([]envTarget, *crypto.LoadedIdentity, error) {
+	targets, source, err := a.resolveEnvTargets(repoRoot, cfg, envFlag, extraFiles)
+	if err != nil {
+		return nil, nil, err
+	}
+	loaded, _, err := a.loadIdentityForEnv(repoRoot, cfg, singleTargetEnv(targets), source != "CI_ENVIRONMENT_NAME")
+	return targets, loaded, err
+}
+
+func (a *App) decryptAndParseEnvEntries(repoRoot string, cfg *config.Config, targets []envTarget, loaded *crypto.LoadedIdentity) ([]dotenv.Entry, error) {
 	// Cache env fingerprints per env.
 	fpCache := make(map[string][]string)
 	var payloads []struct {

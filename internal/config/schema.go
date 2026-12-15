@@ -3,9 +3,11 @@ package config
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"filippo.io/age"
 	"github.com/BurntSushi/toml"
 	"github.com/kairxa/segel/internal/crypto"
 )
@@ -177,4 +179,29 @@ func checkExactSchemaKeys(md toml.MetaData) error {
 		}
 	}
 	return nil
+}
+
+// EnvHumanFingerprints returns only human recipients eligible for split identities.
+func (c *Config) EnvHumanFingerprints(envName string) ([]string, error) {
+	env, ok := c.Environments[envName]
+	if !ok {
+		return nil, fmt.Errorf("unknown environment %q", envName)
+	}
+	var fps []string
+	for _, name := range env.Recipients {
+		entry, ok := c.Recipients[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown recipient %q in environment %q", name, envName)
+		}
+		if entry.Role != RoleHuman {
+			continue
+		}
+		r, err := age.ParseHybridRecipient(entry.Key)
+		if err != nil {
+			return nil, fmt.Errorf("invalid recipient %q", name)
+		}
+		fps = append(fps, crypto.RecipientFingerprint(r))
+	}
+	slices.Sort(fps)
+	return fps, nil
 }

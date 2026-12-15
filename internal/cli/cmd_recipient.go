@@ -109,16 +109,23 @@ func (a *App) cmdRecipientAdd(args []string) error {
 		return err
 	}
 
+	var autoEnv string
+	if !allEnvs && len(targetEnvs) == 1 {
+		autoEnv = targetEnvs[0]
+	}
 	var id *age.HybridIdentity
+	var check func() error
 	if anyNonEmptyEnv(newCfg, targetEnvs) {
-		loaded, lerr := a.loadIdentity()
+		loaded, binding, lerr := a.loadIdentityForEnv(repoRoot, oldCfg, autoEnv, true)
 		if lerr != nil {
 			return lerr
 		}
 		id = loaded.Identity
+		check = autoIdentityCheck(repoRoot, oldCfg, autoEnv, loaded, binding)
 	}
 
 	res, err := tx.Execute(tx.ResealOptions{
+		PreCommitCheck:  check,
 		RepoRoot:        repoRoot,
 		OldConfig:       oldCfg,
 		NewConfig:       newCfg,
@@ -259,17 +266,24 @@ func (a *App) cmdRecipientRemove(args []string) error {
 
 	// Determine target environments containing `name`.
 	var targetEnvs []string
+	var autoEnv string
 	if allEnvs || (envCSV == "" && len(oldCfg.Environments) == 1) {
 		for _, envName := range envNames(oldCfg) {
 			if slices.Contains(oldCfg.Environments[envName].Recipients, name) {
 				targetEnvs = append(targetEnvs, envName)
 			}
 		}
+		if !allEnvs && len(targetEnvs) == 1 {
+			autoEnv = targetEnvs[0]
+		}
 		allEnvs = true
 	} else {
 		sel, serr := selectTargetEnvs(oldCfg, envCSV, false)
 		if serr != nil {
 			return usageErr("%v", serr)
+		}
+		if len(sel) == 1 {
+			autoEnv = sel[0]
 		}
 		for _, envName := range sel {
 			if slices.Contains(oldCfg.Environments[envName].Recipients, name) {
@@ -282,16 +296,30 @@ func (a *App) cmdRecipientRemove(args []string) error {
 	}
 
 	// Load identity (if any target env is non-empty, or to check self-removal!).
+	var loaded *crypto.LoadedIdentity
+	var binding *crypto.TrustBinding
 	var id *age.HybridIdentity
+	var check func() error
 	if anyNonEmptyEnv(oldCfg, targetEnvs) {
-		loaded, lerr := a.loadIdentity()
-		if lerr != nil {
-			return lerr
+		loaded, binding, err = a.loadIdentityForEnv(repoRoot, oldCfg, autoEnv, true)
+		if err != nil {
+			return err
 		}
 		id = loaded.Identity
-	} else if pub, _, perr := a.probeActivePubkey(); perr == nil {
-		if r, rerr := age.ParseHybridRecipient(pub); rerr == nil && crypto.RecipientFingerprint(r) == removedFP && !confirmSelf {
-			return errors.New("refusing to remove your own active identity without --confirm-self-removal")
+		check = autoIdentityCheck(repoRoot, oldCfg, autoEnv, loaded, binding)
+	} else if !confirmSelf {
+		if autoEnv != "" && !a.hasIdentityOverride() && !IsCI() {
+			candidate, err := a.probeSplitIdentity(repoRoot, oldCfg, autoEnv)
+			if err != nil {
+				fmt.Fprintf(a.Stderr, "segel: warning: could not check split identity for empty environment %q: %v\n", autoEnv, err)
+			} else if candidate != nil && candidate.Fingerprint == removedFP {
+				return errors.New("refusing to remove your own active identity without --confirm-self-removal")
+			}
+		}
+		if pub, _, perr := a.probeActivePubkey(); perr == nil {
+			if r, rerr := age.ParseHybridRecipient(pub); rerr == nil && crypto.RecipientFingerprint(r) == removedFP {
+				return errors.New("refusing to remove your own active identity without --confirm-self-removal")
+			}
 		}
 	}
 	if id != nil && crypto.RecipientFingerprint(id.Recipient()) == removedFP && !confirmSelf {
@@ -333,9 +361,10 @@ func (a *App) cmdRecipientRemove(args []string) error {
 
 	// Collect Git-history-aware upstream rotation checklist BEFORE mutating files
 	// (uses current identity to inspect historical commits where `removedFP` was authorized).
-	envVarKeys, nonEnvFiles := collectUpstreamRotationChecklist(repoRoot, oldCfg, targetEnvs, removedFP, id, int64(a.Globals.MaxSize))
+	envVarKeys, nonEnvFiles := collectUpstreamRotationChecklist(repoRoot, oldCfg, targetEnvs, removedFP, loaded, binding, int64(a.Globals.MaxSize))
 
 	res, err := tx.Execute(tx.ResealOptions{
+		PreCommitCheck:     check,
 		RepoRoot:           repoRoot,
 		OldConfig:          oldCfg,
 		NewConfig:          newCfg,
@@ -369,7 +398,7 @@ func (a *App) cmdRecipientRemove(args []string) error {
 			}
 		}
 		if len(nonEnvFiles) > 0 {
-			fmt.Fprintf(a.Stdout, "  Non-dotenv secret files to rotate (%d):\n", len(nonEnvFiles))
+			fmt.Fprintf(a.Stdout, "  Non-dotenv or unverifiable secret files to rotate (%d):\n", len(nonEnvFiles))
 			for _, p := range nonEnvFiles {
 				fmt.Fprintf(a.Stdout, "    - %s\n", p)
 			}
@@ -386,7 +415,11 @@ func (a *App) cmdRecipientRemove(args []string) error {
 // Git commits of affected sealed files (verifying each historical commit against
 // `<rev>:.segel.toml`) and returns the sorted union of env variable names (keys
 // only!) and non-env file paths that `removedFP` could ever have read.
-func collectUpstreamRotationChecklist(repoRoot string, curCfg *config.Config, targetEnvs []string, removedFP string, id *age.HybridIdentity, maxPayload int64) (envKeys []string, otherFiles []string) {
+func collectUpstreamRotationChecklist(repoRoot string, curCfg *config.Config, targetEnvs []string, removedFP string, loaded *crypto.LoadedIdentity, binding *crypto.TrustBinding, maxPayload int64) (envKeys []string, otherFiles []string) {
+	var id *age.HybridIdentity
+	if loaded != nil {
+		id = loaded.Identity
+	}
 	keySet := make(map[string]struct{})
 	fileSet := make(map[string]struct{})
 
@@ -496,11 +529,15 @@ func collectUpstreamRotationChecklist(repoRoot string, curCfg *config.Config, ta
 			if !found {
 				continue
 			}
-			if _, ok := targetEnvSet[envName]; !ok {
-				continue
-			}
 			fps, fperr := hCfg.EnvFingerprints(envName)
 			if fperr != nil || !slices.Contains(fps, removedFP) {
+				continue
+			}
+			if err := authorizeAutoSnapshot(hCfg, envName, loaded, binding); err != nil {
+				fileSet[fmt.Sprintf("%s at %s (unverifiable with automatic identity — rotate all keys in this file)", relPath, ci.SHA)] = struct{}{}
+				continue
+			}
+			if _, ok := targetEnvSet[envName]; !ok {
 				continue
 			}
 			if fcfg.Kind != crypto.KindEnv {
@@ -610,22 +647,25 @@ func (a *App) cmdRekey(args []string) error {
 		return err
 	}
 	var targetEnvs []string
+	var resolved, source string
 	if allEnvs {
 		targetEnvs = envNames(cfg)
 	} else {
-		resolved, rerr := resolveEnvName(cfg, envName)
+		var rerr error
+		resolved, source, rerr = resolveEnvNameWithSource(cfg, envName)
 		if rerr != nil {
 			return usageErr("%v", rerr)
 		}
 		targetEnvs = []string{resolved}
 	}
 
-	loaded, err := a.loadIdentity()
+	loaded, binding, err := a.loadIdentityForEnv(repoRoot, cfg, resolved, source != "CI_ENVIRONMENT_NAME")
 	if err != nil {
 		return err
 	}
 
 	res, err := tx.Execute(tx.ResealOptions{
+		PreCommitCheck:       autoIdentityCheck(repoRoot, cfg, resolved, loaded, binding),
 		RepoRoot:             repoRoot,
 		OldConfig:            cfg,
 		NewConfig:            cfg,
@@ -712,15 +752,18 @@ func (a *App) cmdEnvRename(args []string) error {
 	}
 
 	var id *age.HybridIdentity
+	var check func() error
 	if len(envCfg.Files) > 0 {
-		loaded, lerr := a.loadIdentity()
+		loaded, binding, lerr := a.loadIdentityForEnv(repoRoot, oldCfg, oldName, true)
 		if lerr != nil {
 			return lerr
 		}
 		id = loaded.Identity
+		check = autoIdentityCheck(repoRoot, oldCfg, oldName, loaded, binding)
 	}
 
 	res, err := tx.Execute(tx.ResealOptions{
+		PreCommitCheck:  check,
 		RepoRoot:        repoRoot,
 		OldConfig:       oldCfg,
 		NewConfig:       newCfg,

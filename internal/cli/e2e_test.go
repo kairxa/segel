@@ -64,7 +64,8 @@ func runSegel(t *testing.T, dir string, extraEnv []string, args ...string) runRe
 	// Clean inherited SEGEL_* / CI env so tests are 100% hermetic!
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "SEGEL_") || strings.HasPrefix(kv, "CI=") || strings.HasPrefix(kv, "CI_ENVIRONMENT_NAME=") {
+		if strings.HasPrefix(kv, "SEGEL_") || strings.HasPrefix(kv, "CI=") || strings.HasPrefix(kv, "CI_ENVIRONMENT_NAME=") ||
+			strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "XDG_CONFIG_HOME=") {
 			continue
 		}
 		env = append(env, kv)
@@ -76,6 +77,8 @@ func runSegel(t *testing.T, dir string, extraEnv []string, args ...string) runRe
 			break
 		}
 	}
+	// os/exec keeps the last occurrence, so explicit test overrides win.
+	env = append(env, "HOME="+t.TempDir(), "XDG_CONFIG_HOME=")
 	env = append(env, extraEnv...)
 	cmd.Env = env
 

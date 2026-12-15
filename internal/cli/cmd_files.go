@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -53,7 +54,7 @@ func (a *App) cmdSeal(args []string) error {
 	if err != nil {
 		return err
 	}
-	envName, err := resolveEnvName(cfg, envFlag)
+	envName, source, err := resolveEnvNameWithSource(cfg, envFlag)
 	if err != nil {
 		return usageErr("%v", err)
 	}
@@ -105,6 +106,19 @@ func (a *App) cmdSeal(args []string) error {
 		}
 	}
 
+	// Bootstrap needs no private key unless --rm requires verification.
+	var loadedID *crypto.LoadedIdentity
+	var binding *crypto.TrustBinding
+	if rmSrc || len(cfg.Environments[envName].Files) > 0 {
+		loadedID, binding, err = a.loadIdentityForEnv(repoRoot, cfg, envName, source != "CI_ENVIRONMENT_NAME")
+		if err != nil {
+			if rmSrc {
+				return cryptoErr(fmt.Errorf("--rm requires loading your identity to decrypt-verify the sealed output: %w", err))
+			}
+			return cryptoErr(fmt.Errorf("decrypt access to an existing file in env %q is required to recover env_token: %w", envName, err))
+		}
+	}
+
 	// Acquire repo lock and reload .segel.toml to avoid concurrent bootstrap races.
 	lk, err := tx.LockRepo(repoRoot)
 	if err != nil {
@@ -120,6 +134,12 @@ func (a *App) cmdSeal(args []string) error {
 	if !ok {
 		return fmt.Errorf("environment %q no longer exists in %s", envName, config.ConfigFileName)
 	}
+	if err := revalidateAutoIdentity(repoRoot, cfg, envName, loadedID, binding); err != nil {
+		return err
+	}
+	if loadedID == nil && len(envCfg.Files) > 0 {
+		return errors.New("environment was bootstrapped concurrently; retry seal")
+	}
 	recipients, err := cfg.EnvRecipients(envName)
 	if err != nil {
 		return err
@@ -127,6 +147,10 @@ func (a *App) cmdSeal(args []string) error {
 	targetFPs, err := cfg.EnvFingerprints(envName)
 	if err != nil {
 		return err
+	}
+
+	if rmSrc && !isIdentityRecipient(loadedID.Identity, recipients) {
+		return errors.New("refusing --rm: your identity is not a recipient of this environment and cannot decrypt-verify the sealed output")
 	}
 
 	// Check if path is already declared in a DIFFERENT environment.
@@ -147,7 +171,6 @@ func (a *App) cmdSeal(args []string) error {
 	// - Non-first file in env -> MUST decrypt an existing file in env to recover
 	//   env_token (enforcing T6 capability boundary!).
 	var envToken string
-	var loadedID *crypto.LoadedIdentity
 	if len(envCfg.Files) == 0 {
 		envToken, err = crypto.GenerateEnvToken()
 		if err != nil {
@@ -158,25 +181,7 @@ func (a *App) cmdSeal(args []string) error {
 			return cryptoErr(err)
 		}
 		envCfg.TokenID = tokID
-		// Only load caller identity on an empty env when --rm requires decrypt-verification.
-		if rmSrc {
-			loadedID, err = a.loadIdentity()
-			if err != nil {
-				return fmt.Errorf("--rm requires loading your identity to decrypt-verify the sealed output: %w", err)
-			}
-			if !isIdentityRecipient(loadedID.Identity, recipients) {
-				return errors.New("refusing --rm: your identity is not a recipient of this environment and cannot decrypt-verify the sealed output")
-			}
-		}
 	} else {
-		loadedID, err = a.loadIdentity()
-		if err != nil {
-			return fmt.Errorf("decrypt access to an existing file in env %q is required to recover env_token: %w", envName, err)
-		}
-		if rmSrc && !isIdentityRecipient(loadedID.Identity, recipients) {
-			return errors.New("refusing --rm: your identity is not a recipient of this environment and cannot decrypt-verify the sealed output")
-		}
-
 		// Prefer decrypting relSealedPath itself if already declared (also checks recipient drift!),
 		// else decrypt the first existing sibling in env.
 		probeFile := envCfg.Files[0]
@@ -432,7 +437,7 @@ func (a *App) cmdMv(args []string) error {
 		return err
 	}
 
-	loaded, err := a.loadIdentity()
+	loaded, binding, err := a.loadIdentityForEnv(repoRoot, oldCfg, envName, true)
 	if err != nil {
 		return err
 	}
@@ -449,6 +454,7 @@ func (a *App) cmdMv(args []string) error {
 		ConfirmFunc:     a.confirmTTY,
 		ErrWriter:       a.Stderr,
 		MoveOldPath:     oldRel,
+		PreCommitCheck:  autoIdentityCheck(repoRoot, oldCfg, envName, loaded, binding),
 		MoveNewPath:     newRel,
 	}); err != nil {
 		return mapErr(err)
@@ -480,7 +486,7 @@ func (a *App) cmdEdit(args []string) error {
 	if !found {
 		return fmt.Errorf("%q is not declared in %s", relPath, config.ConfigFileName)
 	}
-	loaded, err := a.loadIdentity()
+	loaded, binding, err := a.loadIdentityForEnv(repoRoot, cfg, envName, true)
 	if err != nil {
 		return err
 	}
@@ -616,6 +622,10 @@ func (a *App) cmdEdit(args []string) error {
 		guard.Preserve()
 		return fmt.Errorf("reload %s after edit (%w); your edited buffer has been preserved at %s (delete it manually once recovered)", config.ConfigFileName, err, editPath)
 	}
+	if err := revalidateAutoIdentity(repoRoot, curCfg, envName, loaded, binding); err != nil {
+		guard.Preserve()
+		return cryptoErr(fmt.Errorf("%w; your edited buffer has been preserved at %s (delete it manually once recovered)", err, editPath))
+	}
 	curEnv, curFC, stillDeclared := curCfg.FindFile(relPath)
 	if !stillDeclared || curEnv != envName || curFC.Kind != fcfg.Kind || curCfg.Environments[envName].TokenID != expected.TokenID {
 		guard.Preserve()
@@ -696,7 +706,7 @@ func (a *App) cmdDecrypt(args []string) error {
 	if !found {
 		return fmt.Errorf("%q is not declared in %s (if you ran raw `git mv`, use `segel mv` instead)", relPath, config.ConfigFileName)
 	}
-	loaded, err := a.loadIdentity()
+	loaded, _, err := a.loadIdentityForEnv(repoRoot, cfg, envName, true)
 	if err != nil {
 		return err
 	}
@@ -804,11 +814,6 @@ func (a *App) cmdDiff(args []string) error {
 	if err != nil {
 		return err
 	}
-	loaded, err := a.loadIdentity()
-	if err != nil {
-		return err
-	}
-
 	rev1 := "HEAD"
 	rev2 := "" // empty => working tree
 	if fs.NArg() >= 2 {
@@ -818,7 +823,23 @@ func (a *App) cmdDiff(args []string) error {
 		rev2 = fs.Arg(2)
 	}
 
-	oldSF, oldKind, err := decryptAtGitRev(repoRoot, rev1, relPath, loaded.Identity, int64(a.Globals.MaxSize))
+	oldCfg, oldSHA, err := configAtGitRev(repoRoot, rev1)
+	if err != nil {
+		return cryptoErr(err)
+	}
+	newCfg, newSHA := workCfg, ""
+	if rev2 != "" {
+		newCfg, newSHA, err = configAtGitRev(repoRoot, rev2)
+		if err != nil {
+			return cryptoErr(err)
+		}
+	}
+	loaded, err := a.loadDiffIdentity(repoRoot, relPath, oldCfg, newCfg)
+	if err != nil {
+		return err
+	}
+
+	oldSF, oldKind, err := decryptAtGitRev(repoRoot, oldSHA, oldCfg, relPath, loaded.Identity, int64(a.Globals.MaxSize))
 	if err != nil {
 		return cryptoErr(fmt.Errorf("decrypt %s at %s: %w", relPath, rev1, err))
 	}
@@ -832,7 +853,7 @@ func (a *App) cmdDiff(args []string) error {
 			return cryptoErr(fmt.Errorf("decrypt %s in working tree: %w", relPath, err))
 		}
 	} else {
-		newSF, newKind, err = decryptAtGitRev(repoRoot, rev2, relPath, loaded.Identity, int64(a.Globals.MaxSize))
+		newSF, newKind, err = decryptAtGitRev(repoRoot, newSHA, newCfg, relPath, loaded.Identity, int64(a.Globals.MaxSize))
 		if err != nil {
 			return cryptoErr(fmt.Errorf("decrypt %s at %s: %w", relPath, rev2, err))
 		}
@@ -913,7 +934,39 @@ func printSimpleLineDiff(w io.Writer, oldText, newText string) {
 	}
 }
 
-func decryptAtGitRev(repoRoot, rev, relPath string, id *age.HybridIdentity, maxPayload int64) (*crypto.SealedFile, crypto.Kind, error) {
+// A split key must be authorized as human in both snapshots. A legacy
+// default key takes precedence if either snapshot lists it as a recipient.
+func (a *App) loadDiffIdentity(root, path string, oldCfg, newCfg *config.Config) (*crypto.LoadedIdentity, error) {
+	env, _, oldOK := oldCfg.FindFile(path)
+	other, _, newOK := newCfg.FindFile(path)
+	if !oldOK || !newOK {
+		return nil, cryptoErr(fmt.Errorf("%q must be declared in both revisions", path))
+	}
+	if env != other || oldCfg.RepoID != newCfg.RepoID {
+		return a.loadIdentity()
+	}
+	req := crypto.AutoIdentityRequest{RepoRoot: root, RepoID: oldCfg.RepoID, Env: env}
+	for _, cfg := range []*config.Config{oldCfg, newCfg} {
+		fps, err := cfg.EnvFingerprints(env)
+		if err != nil {
+			return nil, err
+		}
+		req.EnvFingerprints = append(req.EnvFingerprints, fps...)
+		humans, err := cfg.EnvHumanFingerprints(env)
+		if err != nil {
+			return nil, err
+		}
+		if cfg == oldCfg {
+			req.HumanFingerprints = humans
+		} else {
+			req.HumanFingerprints = slices.DeleteFunc(req.HumanFingerprints, func(fp string) bool { return !slices.Contains(humans, fp) })
+		}
+	}
+	loaded, _, err := a.resolveIdentityRequest(req)
+	return loaded, err
+}
+
+func configAtGitRev(repoRoot, rev string) (*config.Config, string, error) {
 	sha, err := git.VerifyCommitRev(repoRoot, rev)
 	if err != nil {
 		return nil, "", err
@@ -926,9 +979,13 @@ func decryptAtGitRev(repoRoot, rev, relPath string, id *age.HybridIdentity, maxP
 	if err != nil {
 		return nil, "", fmt.Errorf("decode %s at %s: %w", config.ConfigFileName, rev, err)
 	}
+	return hCfg, sha, nil
+}
+
+func decryptAtGitRev(repoRoot, sha string, hCfg *config.Config, relPath string, id *age.HybridIdentity, maxPayload int64) (*crypto.SealedFile, crypto.Kind, error) {
 	envName, fcfg, found := hCfg.FindFile(relPath)
 	if !found {
-		return nil, "", fmt.Errorf("%q not declared in %s at %s", relPath, config.ConfigFileName, rev)
+		return nil, "", fmt.Errorf("%q not declared in %s at %s", relPath, config.ConfigFileName, sha)
 	}
 	fps, err := hCfg.EnvFingerprints(envName)
 	if err != nil {
@@ -936,7 +993,7 @@ func decryptAtGitRev(repoRoot, rev, relPath string, id *age.HybridIdentity, maxP
 	}
 	blob, err := git.ReadFileAtRev(repoRoot, sha, relPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("read %s at %s: %w", relPath, rev, err)
+		return nil, "", fmt.Errorf("read %s at %s: %w", relPath, sha, err)
 	}
 	sf, err := crypto.Open(bytes.NewReader(blob), id, maxPayload)
 	if err != nil {
@@ -1047,7 +1104,7 @@ func (a *App) cmdMerge(args []string) error {
 		return fmt.Errorf("%q has no unmerged conflict stages in the git index", relPath)
 	}
 
-	loaded, err := a.loadIdentity()
+	loaded, binding, err := a.loadIdentityForEnv(repoRoot, cfg, envName, true)
 	if err != nil {
 		return err
 	}
@@ -1067,6 +1124,7 @@ func (a *App) cmdMerge(args []string) error {
 		}
 	}()
 
+	errStageScope := errors.New("merge stage is outside the automatic identity approval")
 	decryptStage := func(stNum int) (*crypto.SealedFile, error) {
 		if sf, ok := decStages[stNum]; ok {
 			return sf, nil
@@ -1093,6 +1151,9 @@ func (a *App) cmdMerge(args []string) error {
 		sEnv, sFC, sFound := stageCfg.FindFile(relPath)
 		if !sFound {
 			return nil, fmt.Errorf("stage :%d: %q not declared in %s at %s", stNum, relPath, config.ConfigFileName, rev)
+		}
+		if err := authorizeAutoSnapshot(stageCfg, sEnv, loaded, binding); err != nil {
+			return nil, cryptoErr(fmt.Errorf("%w (:%d: %s): %v; use an explicit -i <path>", errStageScope, stNum, relPath, err))
 		}
 		sFPs, fperr := stageCfg.EnvFingerprints(sEnv)
 		if fperr != nil {
@@ -1217,16 +1278,27 @@ func (a *App) cmdMerge(args []string) error {
 		return fmt.Errorf("%q is no longer declared in %s", relPath, config.ConfigFileName)
 	}
 
+	if err := revalidateAutoIdentity(repoRoot, cfg, envName, loaded, binding); err != nil {
+		return err
+	}
+
 	// Recover the env_token matching the resolved .segel.toml's token_id!
 	resolvedTokID := cfg.Environments[envName].TokenID
 	envToken := ""
-	for _, stNum := range []int{2, 3, 1} {
+	// Prefer the selected side before attempting any discarded stage.
+	tokenStages := []int{2, 3, 1}
+	if pickTheirs {
+		tokenStages = []int{3, 2, 1}
+	}
+	for _, stNum := range tokenStages {
 		sf := decStages[stNum]
 		if sf == nil {
 			// Best-effort decrypt other stages ONLY if needed to find resolved token_id.
-			if s2, serr := decryptStage(stNum); serr == nil {
-				sf = s2
+			s2, serr := decryptStage(stNum)
+			if errors.Is(serr, errStageScope) {
+				return serr
 			}
+			sf = s2
 		}
 		if sf != nil {
 			if tid, err := crypto.EnvTokenCommitmentHex(sf.Header.EnvToken); err == nil && tid == resolvedTokID {
